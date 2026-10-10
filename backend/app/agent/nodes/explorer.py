@@ -31,6 +31,27 @@ async def explorer_node(state: AgentState) -> Dict[str, Any]:
 
     kb_code_hits = list((state.get("knowledge_context") or {}).get("code") or [])
 
+    # 符号图谱联动：首轮注入符号速览（从盲搜变导航搜），并提供 symbols 工具
+    symbol_digest: list = []
+    symbol_lookup = None
+    try:
+        from app.api.knowledge import get_knowledge_base
+        kb = get_knowledge_base()
+        if kb is not None:
+            hits = kb.search_symbols(user_query, limit=10) or []
+            symbol_digest = [
+                "%s %s @ %s:%s" % (
+                    s.get("kind") or "symbol",
+                    s.get("signature") or s.get("name") or "",
+                    s.get("file_path") or "?",
+                    s.get("line_start") or 0,
+                )
+                for s in hits
+            ]
+            symbol_lookup = lambda pattern: kb.search_symbols(pattern, limit=10)  # noqa: E731
+    except Exception as e:
+        logger.info("符号图谱不可用，探索退化为纯 grep/glob/read: %s", e)
+
     # 工作区既有文件（存在且非空时才纳入）
     ws_root = None
     if project_id:
@@ -43,7 +64,7 @@ async def explorer_node(state: AgentState) -> Dict[str, Any]:
 
     try:
         corpus = build_corpus(kb_code_hits, ws_root)
-        if len(corpus) == 0:
+        if len(corpus) == 0 and not symbol_digest:
             msg = "🔎 代码探索跳过：无 KB 命中且工作区为空。"
             return {
                 "exploration": {"status": "skipped", "error": "empty corpus", "rounds": 0,
@@ -53,7 +74,8 @@ async def explorer_node(state: AgentState) -> Dict[str, Any]:
 
         router = get_gateway_router()
         exploration = await run_exploration(
-            router, user_id, role, user_query, corpus, max_rounds=4
+            router, user_id, role, user_query, corpus, max_rounds=4,
+            symbol_digest=symbol_digest, symbol_lookup=symbol_lookup,
         )
     except Exception as e:  # 双保险：探索绝不阻断管线
         logger.warning("探索循环异常（降级跳过）: %s", e)
@@ -61,9 +83,10 @@ async def explorer_node(state: AgentState) -> Dict[str, Any]:
                        "tool_calls": [], "files_read": [], "summary": ""}
 
     if exploration.get("status") == "ok":
-        msg = "🔎 代码探索完成：%d 轮工具调用（grep/glob/read），精读 %d 个文件。关键发现：%s" % (
+        msg = "🔎 代码探索完成：%d 轮工具调用（symbols/grep/glob/read），精读 %d 个文件，符号命中 %d。关键发现：%s" % (
             len(exploration.get("tool_calls", [])),
             len(exploration.get("files_read", [])),
+            len(symbol_digest),
             exploration.get("summary") or "(无)",
         )
     else:

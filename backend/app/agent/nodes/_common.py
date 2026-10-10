@@ -218,7 +218,7 @@ def default_file_tree(language: str, project_name: str) -> List[str]:
     if language == "java":
         return ["src/main/java/App.java", "pom.xml", "README.md"]
     # python 默认
-    return ["main.py", "requirements.txt", "README.md"]
+    return ["main.py", "tests/test_main.py", "requirements.txt", "README.md"]
 
 
 def default_skeleton(language: str, project_name: str) -> Dict[str, str]:
@@ -321,6 +321,12 @@ def default_skeleton(language: str, project_name: str) -> Dict[str, str]:
             "if __name__ == '__main__':\n"
             "    main()\n"
         ),
+        # 运行时验证：mock 骨架同样带测试，工程循环 pytest 段会真实执行
+        "tests/test_main.py": (
+            "from main import add\n\n\ndef test_add_normal():\n"
+            "    assert add(1, 2) == 3\n\n\n"
+            "def test_add_zero():\n    assert add(0, 0) == 0\n"
+        ),
         "requirements.txt": "# 无第三方依赖\n",
-        "README.md": "# %s\n\nPython 项目骨架（mock 模式生成）。\n\n## 运行\n```bash\npython main.py\n```\n" % name,
+        "README.md": "# %s\n\nPython 项目骨架（mock 模式生成）。\n\n## 运行\n```bash\npython main.py\n```\n\n## 测试\n```bash\npython -m pytest tests/ -q\n```\n" % name,
     }

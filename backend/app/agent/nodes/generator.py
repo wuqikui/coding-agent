@@ -23,7 +23,20 @@ _SYSTEM = (
     "你是资深工程师。按文件树生成完整可运行的项目代码。\n"
     "输出【严格 JSON】：{\"<相对路径>\": \"<文件完整内容>\", ...}\n"
     "要求：覆盖文件树中的所有文件；内容为纯代码，不要 markdown 围栏；不要解释。\n"
+    "必须同时产出测试文件验证核心逻辑的行为正确（python 项目生成 tests/test_*.py，"
+    "从项目根导入被测模块，覆盖主要函数的正常与边界用例）——"
+    "测试会真实执行，断言失败将触发修复循环。\n"
     "若收到修复指令，请针对 build_log 中的错误最小化修复。"
+)
+
+# 修复轮专用：最小化改动，只输出受影响文件（未提及的文件保持不变）
+_SYSTEM_FIX = (
+    "你是资深工程师。上一轮构建/测试失败，请做【最小化修复】。\n"
+    "输出【严格 JSON】：只包含需要修改的文件的完整新内容 {\"<相对路径>\": \"<内容>\"}\n"
+    "规则：未提及的文件将保持不变，因此不要输出未受影响的文件；"
+    "只针对构建日志中的错误改动，不要顺手重构；若日志是测试断言失败，"
+    "优先修复被测代码而非测试本身（除非测试明显有误）；"
+    "内容为纯代码，不要 markdown 围栏；不要解释。"
 )
 
 
@@ -64,11 +77,33 @@ async def generator_node(state: AgentState) -> Dict[str, Any]:
         )
     )
     if is_fix and build_log:
-        user_prompt += "\n上一轮构建日志（请据此修复）：\n%s\n" % build_log[:2000]
+        user_prompt += "\n上一轮构建日志（请据此最小化修复，只输出需要修改的文件）：\n%s\n" % build_log[:2000]
 
-    raw = await _common.call_llm(router, user_id, role, _SYSTEM, user_prompt, max_tokens=4096, temperature=gen_temperature)
+    raw = await _common.call_llm(
+        router, user_id, role,
+        _SYSTEM_FIX if is_fix else _SYSTEM,
+        user_prompt, max_tokens=4096, temperature=gen_temperature,
+    )
 
-    generated = _build_generated(raw, file_tree, primary_language or "python", project_name or "generated_project")
+    generated, llm_fallback = _build_generated(
+        raw, file_tree, primary_language or "python", project_name or "generated_project",
+        allow_raw_single=not is_fix,
+    )
+
+    # 修复轮保护：
+    # 1) 响应解析失败（走了兜底）→ 视为"无变更"，绝不用兜底内容覆盖既有项目
+    # 2) 过滤掉 prev_files/file_tree 之外的新路径（防幻觉新文件扩大改动面）
+    if is_fix:
+        prev_files = dict(state.get("generated_files") or {})
+        if llm_fallback:
+            logger.warning("修复轮 LLM 响应解析失败，本次视为无变更")
+            generated = {}
+        allowed = set(prev_files.keys()) | set(file_tree)
+        filtered = {k: v for k, v in generated.items() if k in allowed}
+        dropped = set(generated.keys()) - set(filtered.keys())
+        if dropped:
+            logger.info("修复轮过滤幻觉新文件: %s", sorted(dropped))
+        generated = filtered
 
     # 合并既有生成结果（修复时保留未变文件）
     if is_fix:
@@ -118,8 +153,18 @@ def _build_generated(
     file_tree: list,
     language: str,
     project_name: str,
-) -> Dict[str, str]:
-    """从 LLM 响应中构造 {path: content}。"""
+    allow_raw_single: bool = True,
+) -> tuple:
+    """从 LLM 响应中构造 {path: content}。
+
+    Args:
+        allow_raw_single: 单文件场景是否允许"整段响应当作文件内容"的回退。
+            修复轮传 False——修复协议要求 JSON，纯文本响应视为解析失败。
+
+    Returns:
+        (files, fallback)：fallback=True 表示走了兜底路径（响应解析失败），
+        修复轮应视为"无变更"而不是用兜底内容覆盖项目。
+    """
     # 1. JSON
     parsed = _common.parse_json_safely(raw)
     if isinstance(parsed, dict) and parsed:
@@ -128,21 +173,21 @@ def _build_generated(
             if isinstance(k, str) and isinstance(v, str):
                 out[k.strip()] = v
         if out:
-            return out
+            return out, False
 
     # 2. 骨架解析（mock 模板）
     skeleton = _common.parse_skeleton(raw)
     if skeleton:
-        return skeleton
+        return skeleton, False
 
     # 3. file_tree 单文件 → 整段响应作为该文件内容
-    if len(file_tree) == 1 and raw.strip():
-        return {file_tree[0]: raw.strip() + "\n"}
+    if allow_raw_single and len(file_tree) == 1 and raw.strip():
+        return {file_tree[0]: raw.strip() + "\n"}, False
 
-    # 4. 默认骨架
+    # 4. 默认骨架（兜底）
     default = _common.default_skeleton(language, project_name)
     if default:
-        return default
+        return default, True
 
     # 5. 终极兜底
-    return {"README.md": "# 生成失败\n\nLLM 未返回有效内容。\n\n```\n%s\n```" % raw[:2000]}
+    return {"README.md": "# 生成失败\n\nLLM 未返回有效内容。\n\n```\n%s\n```" % raw[:2000]}, True

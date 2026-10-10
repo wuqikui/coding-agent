@@ -280,6 +280,27 @@ class KnowledgeBase:
                     return out
         return out
 
+    def search_symbols(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """公开的符号检索入口（供 Agent 探索器等使用）。
+
+        返回轻量 dict：{name, signature, file_path, line_start, kind, score}。
+        """
+        out: List[Dict[str, Any]] = []
+        try:
+            for r in self._search_code_symbols(query, limit=limit):
+                meta = r.get("metadata") or {}
+                out.append({
+                    "name": (r.get("content") or "").split("(")[0].strip()[:60],
+                    "signature": r.get("content") or "",
+                    "file_path": meta.get("file_path") or "",
+                    "line_start": meta.get("line_start") or 0,
+                    "kind": meta.get("kind") or "",
+                    "score": r.get("score", 0.0),
+                })
+        except Exception as e:
+            logger.warning("search_symbols 失败（返回空）: %s", e)
+        return out
+
     @staticmethod
     def _symbol_to_result(sym: Dict[str, Any], score: float = 0.0) -> Dict[str, Any]:
         """把符号记录转成 search 结果格式。"""

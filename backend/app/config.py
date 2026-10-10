@@ -68,6 +68,9 @@ class Settings(BaseSettings):
     # 管线默认温度（coding 求稳取低温）；修复轮固定 0.0，Chat 对话仍为 0.7
     AGENT_TEMPERATURE: float = 0.2
 
+    # --- 修复经验记忆 ---
+    FIX_MEMORY_PATH: str = "./data/fix_memory.db"
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"

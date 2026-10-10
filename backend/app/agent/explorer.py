@@ -44,13 +44,14 @@ _SKIP_EXTS = {
 _SYSTEM = (
     "你是代码探索器。在生成代码前，用工具迭代探索代码库，弄清：已有模块划分、"
     "关键函数/类签名、命名与结构约定、可复用的实现。\n"
-    "每轮只输出【一个 JSON 动作】，格式（四选一）：\n"
+    "每轮只输出【一个 JSON 动作】，格式（五选一）：\n"
+    '{"tool": "symbols", "args": {"pattern": "符号名或关键词"}}\n'
     '{"tool": "grep", "args": {"pattern": "正则"}}\n'
     '{"tool": "glob", "args": {"pattern": "如 src/*.py 或 **/*.cpp"}}\n'
     '{"tool": "read", "args": {"path": "文件路径"}}\n'
     '{"tool": "finish", "args": {"summary": "50字以内的关键发现总结"}}\n'
-    "策略：先 glob 看结构，再 grep 定位符号，read 精读 1-3 个关键文件后 finish。"
-    "只输出 JSON，不要解释。"
+    "策略：优先用首轮给出的【符号速览】定位关键文件，再 read 精读 1-3 个；"
+    "符号不够时用 symbols/grep 检索。探索完毕后 finish。只输出 JSON，不要解释。"
 )
 
 
@@ -206,8 +207,14 @@ async def run_exploration(
     user_query: str,
     corpus: ExploreCorpus,
     max_rounds: int = 4,
+    symbol_digest: Optional[List[str]] = None,
+    symbol_lookup: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """执行 agentic 探索循环。
+
+    Args:
+        symbol_digest: 首轮注入的符号速览（来自符号图谱，"name sig @ file:line" 行列表）。
+        symbol_lookup: symbols 工具的后端查询函数 pattern -> List[dict]（None 则该工具不可用）。
 
     Returns:
         {status: ok|degraded|skipped, rounds, tool_calls, files_read, summary, error}
@@ -221,7 +228,7 @@ async def run_exploration(
         "summary": "",
         "error": "",
     }
-    if len(corpus) == 0:
+    if len(corpus) == 0 and not symbol_digest:
         result["status"] = "skipped"
         result["error"] = "语料为空（无 KB 命中且工作区为空）"
         return result
@@ -231,13 +238,20 @@ async def run_exploration(
 
     for round_i in range(1, max_rounds + 1):
         result["rounds"] = round_i
+        digest_part = ""
+        if symbol_digest:
+            digest_part = "符号速览（来自符号图谱，可直接 read 对应文件）：\n%s\n" % (
+                "\n".join(symbol_digest[:12])
+            )
         user_prompt = (
             "用户需求：%s\n"
+            "%s"
             "语料文件列表（共 %d 个）：\n%s\n"
             "历史动作与观察：\n%s\n"
             "请输出下一个 JSON 动作。"
         ) % (
             user_query[:1500],
+            digest_part,
             len(corpus),
             "\n".join(corpus.paths[:80]) or "(空)",
             "\n".join(history[-6:]) or "(无，这是第一轮)",
@@ -272,7 +286,7 @@ async def run_exploration(
             history.append("[第%d轮] finish: %s" % (round_i, result["summary"]))
             break
 
-        observation, ok = _execute_tool(corpus, tool, args)
+        observation, ok = _execute_tool(corpus, tool, args, symbol_lookup)
         result["tool_calls"].append({"round": round_i, "tool": tool, "args": args, "ok": ok})
         if tool == "read" and ok:
             path = str(args.get("path", ""))
@@ -286,8 +300,35 @@ async def run_exploration(
     return result
 
 
-def _execute_tool(corpus: ExploreCorpus, tool: str, args: Dict[str, Any]) -> Tuple[str, bool]:
+def _execute_tool(
+    corpus: ExploreCorpus,
+    tool: str,
+    args: Dict[str, Any],
+    symbol_lookup: Optional[Any] = None,
+) -> Tuple[str, bool]:
     """执行单个工具，返回 (观察文本, 是否有效)。"""
+    if tool == "symbols":
+        if symbol_lookup is None:
+            return "(symbols 工具不可用：符号图谱未就绪；改用 grep/glob)", False
+        pattern = str(args.get("pattern", ""))
+        try:
+            hits = symbol_lookup(pattern) or []
+        except Exception as e:
+            return "(symbols 查询失败: %s)" % e, False
+        if not hits:
+            return "(symbols 无命中) pattern=%s" % pattern, False
+        lines = []
+        for s in hits[:15]:
+            if isinstance(s, dict):
+                lines.append("%s %s @ %s:%s" % (
+                    s.get("kind") or "symbol",
+                    s.get("signature") or s.get("name") or "",
+                    s.get("file_path") or "?",
+                    s.get("line_start") or 0,
+                ))
+            else:
+                lines.append(str(s))
+        return "\n".join(lines), True
     if tool == "grep":
         pattern = str(args.get("pattern", ""))
         hits = corpus.grep(pattern)

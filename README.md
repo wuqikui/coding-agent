@@ -72,8 +72,8 @@
 │  ┌─────────────────── Coding Agent 生成管线 ──────────────────┐  │
 │  │ planner → retriever → explorer → architect → generator    │  │
 │  │                                → writer → runner  ⇄ gen   │  │
-│  │ explorer: agentic grep/glob/read 迭代探索（KB+工作区，    │  │
-│  │           最多 4 轮，降级安全不阻断）                       │  │
+│  │ explorer: agentic symbols/grep/glob/read 迭代探索          │  │
+│  │   （符号图谱导航搜 + KB/工作区语料，最多 4 轮，降级安全） │  │
 │  │                                   ↓ 成功                    │  │
 │  │                                   finalizer               │  │
 │  │ （langgraph 不可用时自动降级为内置 FallbackGraph）          │  │
@@ -429,6 +429,14 @@ Python: 三段编译 → py_compile 语法检查 → 顶层模块导入冒烟（
 
 附带 `CCPlusRuleScanner` 静态规则扫描（无 clang-tidy 时启用）：CMake 目标缺 `PUBLIC/PRIVATE` 可见性、裸 `new`（建议 `std::make_unique/shared` 的 RAII 写法）、常见未定义行为模式。
 
+### 运行时验证（编译通过 ≠ 行为正确）
+
+生成阶段要求 LLM 同时产出测试文件（Python 项目为 `tests/test_*.py`，从项目根导入被测模块），工程循环的 pytest 段会**真实执行**这些测试：断言失败被解析为结构化错误进入修复循环（LLM 修复轮优先修被测代码而非测试本身）。mock 骨架同样自带测试，无 GPU 也能演示完整闭环。
+
+### 修复经验记忆（越用越准）
+
+每轮修复的「错误签名 → 修复方式 → 是否成功」持久化到 SQLite（`data/fix_memory.db`）。同一错误模式跨项目共享经验：某类修复历史失败 ≥3 次且从未成功后，后续自动跳过规则修复、直接交 LLM 轮，不再浪费修复轮次。签名不含文件路径，且成功过一次即解除"黑名单"。
+
 ### 沙箱三种模式
 
 - `process`：本机子进程执行（开发/轻量场景）。
@@ -461,6 +469,7 @@ python -m pytest tests/ -v
 | `test_acceptance.py` | 验收用例 AC-1/2/3/4/6/10：3 人并发无超时、全栈项目生成、RBAC 越权拒绝、离线可用、通道隔离、审计可查 |
 | `test_build_loop.py` | 工程循环、错误解析、AutoFixer、C++ 规则扫描、Python 三段编译与修复闭环 |
 | `test_explorer.py` | agentic 探索器：grep/glob/read 工具、迭代循环、降级安全、管线注册 |
+| `test_tier1.py` | 符号图谱联动、修复经验记忆（known_bad 跳过）、运行时验证（pytest 断言进循环）、增量修复（最小化提示 + 幻觉新文件过滤） |
 | `test_style.py` | 风格检测/一致性检查/自动重写（18 个用例，含风格一致性评分阈值） |
 | `test_tools_rbac.py` | 危险命令 block/warn/safe、readonly 调 shell 返回 403、工具冒烟 |
 | `test_audit.py` | 哈希链生成与校验 |
@@ -489,9 +498,12 @@ python -m pytest tests/ -v
 
 - 35+ 端点后端、React 管理/对话前端、4 容器 Compose 编排、离线镜像导入导出脚本
 - 8 节点生成管线（planner→retriever→**explorer**→architect→generator→writer→runner→finalizer；langgraph 缺失时自动降级）
-  - **explorer**：agentic grep/glob/read 迭代探索（LLM 逐轮发起工具调用探索 KB 代码库与工作区，最多 4 轮，mock/异常自动降级不阻断）
+  - **explorer**：agentic symbols/grep/glob/read 迭代探索（符号图谱导航搜 + KB/工作区语料，最多 4 轮，mock/异常自动降级不阻断）
 - C/C++ + Python + npm 工程强制编译修复循环
   - Python 三段编译：py_compile → 顶层模块导入冒烟 → pytest；自动修复：补冒号 / TabError / 缺依赖写 requirements.txt
+  - **运行时验证**：生成阶段同步产出测试文件，pytest 断言失败进修复循环
+  - **修复经验记忆**：错误签名→修复成败 持久化，已知无效的规则修复自动跳过
+  - **增量修复**：修复轮最小化提示、只改受影响文件、幻觉新文件过滤、解析失败视为无变更
 - 四通道隔离知识库（符号图谱优先 + 向量兜底）、7 语言风格画像与自动重写
 - RBAC + JWT、哈希链审计、出网守卫 + sha256 导入、8 步首启向导
 - mock 推理后端下 3 人并发验收通过
@@ -499,8 +511,8 @@ python -m pytest tests/ -v
 ### 已知边界 / 后续完善（v0.2+ 候选）
 
 - **部署机验证**：Docker 镜像 build、GPU 直通、vLLM 实际加载大模型权重需在带先进显卡的台式机上现场验证。
-- **更多语言的工程循环**：为 Rust(cargo)、Go(go test/build)、Java(maven/gradle) 补齐错误解析与自动修复规则。
-- **探索器增强**：探索轮次与工具覆盖率可视化；探索结果与符号图谱联动（先查符号再 read 精读）。
+- **更多语言的工程循环**：为 Rust(cargo)、Go(go test/build)、Java(maven/gradle) 补齐错误解析与自动修复规则；C++ 运行时验证（ctest）。
+- **探索器增强**：探索轮次与工具覆盖率可视化；统一 diff 式补丁修复（当前为"只改受影响文件"粒度）。
 - **LDAP/AD 真实域控联调**、>10 人规模压力测试。
 - 沙箱 docker 模式与生成管线在生产配置（SANDBOX_MODE=docker）下的端到端联调。
 

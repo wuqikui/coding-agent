@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import get_settings
+from app.agent.fix_memory import error_sig, get_fix_memory
 from app.sandbox.runner import CommandResult, SandboxRunner
 
 logger = logging.getLogger("agent.build_loop")
@@ -79,6 +80,7 @@ class BuildResult:
     project_type: str = ""
     artifacts: List[str] = field(default_factory=list)
     linter_findings: List[CompileError] = field(default_factory=list)
+    memory_notes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -92,6 +94,7 @@ class BuildResult:
             "project_type": self.project_type,
             "artifacts": self.artifacts,
             "linter_findings": [e.to_dict() for e in self.linter_findings],
+            "memory_notes": self.memory_notes,
             "build_log_excerpt": self.build_log[-2000:],
         }
 
@@ -144,6 +147,16 @@ _PY_COMBINED_RE = re.compile(
     r"(?:\((?P<code>[^)]*)\))?:\s*(?P<message>.+)$"
 )
 
+# pytest --tb=short 位置行: tests/test_main.py:5: in test_add
+_PY_SHORTLOC_RE = re.compile(
+    r"^(?P<file>[^:\s]+\.\w+):(?P<line>\d+):\s+in\s+\S+"
+)
+
+# pytest 失败摘要行（-q 也输出）: FAILED tests/test_main.py::test_add - assert -1 == 3
+_PY_FAILED_RE = re.compile(
+    r"^FAILED (?P<test>\S+)(?:\s+-\s+(?P<msg>.+))?$"
+)
+
 
 class CompileErrorParser:
     """解析编译器/链接器/cmake 输出为结构化错误列表。"""
@@ -178,6 +191,11 @@ class CompileErrorParser:
                     py_loc = ("", 0)
                     continue
                 py_loc = (py_file, py_line)
+                continue
+            # pytest --tb=short 位置行: "tests/x.py:5: in test_add"（为其后的 E 行提供定位）
+            m_short = _PY_SHORTLOC_RE.match(line)
+            if m_short:
+                py_loc = (m_short.group("file"), int(m_short.group("line")))
                 continue
             err = self._parse_line(line, py_loc)
             if err:
@@ -253,6 +271,20 @@ class CompileErrorParser:
                 severity="warning" if exc_type.endswith("Warning") else "error",
                 message=m.group("message"),
                 code=exc_type,
+                source="python",
+            )
+        # pytest 失败摘要行（任何 tb 格式下 -q 都会输出，是测试失败最可靠的标志）
+        m = _PY_FAILED_RE.match(line)
+        if m:
+            test_id = m.group("test")
+            file_part = test_id.split("::")[0]
+            msg = m.group("msg") or "测试失败"
+            return CompileError(
+                file=file_part if file_part.endswith(".py") else "",
+                line=0,
+                severity="error",
+                message="测试失败: %s - %s" % (test_id, msg),
+                code="AssertionError",
                 source="python",
             )
         # pytest --tb=line 单行格式（file:line: ExcType: msg）
@@ -356,12 +388,39 @@ _PY_SKIP_DIRS = {
 class AutoFixer:
     """基于错误模式的规则化自动修复。"""
 
-    def __init__(self, project_root: Path) -> None:
+    def __init__(self, project_root: Path, memory: Optional[Any] = None) -> None:
         self.root = project_root
+        # 修复经验记忆（FixMemory 或 None）：known_bad 的错误跳过规则修复
+        self.memory = memory
+        self.last_skipped_sigs: List[str] = []
 
     def fix_errors(self, errors: List[CompileError]) -> List[FixAction]:
         """对一组错误做修复，返回已应用的 FixAction 列表。"""
         actions: List[FixAction] = []
+
+        # 经验记忆：历史上反复失败（known_bad）的错误跳过规则修复，留给 LLM 轮
+        if self.memory is not None:
+            try:
+                bad = self.memory.known_bad_sigs([error_sig(e) for e in errors])
+            except Exception as e:
+                logger.warning("经验记忆查询失败（忽略）: %s", e)
+                bad = {}
+            remaining: List[CompileError] = []
+            for e in errors:
+                sig = error_sig(e)
+                if sig in bad:
+                    actions.append(FixAction(
+                        file=e.file or "requirements.txt",
+                        description="经验记忆：该修复已失败 %d 次，跳过规则修复（交 LLM 轮）" % bad[sig]["applied_count"],
+                        applied=False,
+                    ))
+                    self.last_skipped_sigs.append(sig)
+                else:
+                    remaining.append(e)
+            errors = remaining
+        else:
+            self.last_skipped_sigs = []
+
         # 按 file 分组
         by_file: Dict[str, List[CompileError]] = {}
         for e in errors:
@@ -755,6 +814,7 @@ class BuildLoop:
         self,
         sandbox: Optional[SandboxRunner] = None,
         max_rounds: Optional[int] = None,
+        memory: Optional[Any] = None,
     ) -> None:
         self.sandbox = sandbox or SandboxRunner()
         settings = get_settings()
@@ -764,6 +824,8 @@ class BuildLoop:
             self.max_rounds = 5
         self.parser = CompileErrorParser()
         self.scanner = CCPlusRuleScanner()
+        # 修复经验记忆（None = 降级关闭）
+        self.memory = memory if memory is not None else get_fix_memory()
 
     async def run(self, project_root: Path, files: List[str]) -> BuildResult:
         """对项目根下的一组文件跑工程循环。"""
@@ -797,6 +859,7 @@ class BuildLoop:
             return result
 
         # 主循环
+        attempted: List[str] = []  # 本轮跑过的错误签名（供经验记忆回填）
         for round_i in range(1, self.max_rounds + 1):
             result.rounds = round_i
             log_lines.append("\n---- Round %d ----" % round_i)
@@ -832,10 +895,26 @@ class BuildLoop:
                 result.status = "failed"
                 break
 
-            # 自动修复
-            fixer = AutoFixer(project_root)
+            # 自动修复（带经验记忆）
+            fixer = AutoFixer(project_root, memory=self.memory)
             actions = fixer.fix_errors(errors)
             result.fixes.extend(actions)
+            attempted.extend(error_sig(e) for e in errors)
+            # 记录修复尝试（known_bad 累积依赖此数据）
+            if self.memory is not None:
+                try:
+                    applied_desc: Dict[str, str] = {}
+                    for a in actions:
+                        if a.applied:
+                            applied_desc[a.file] = a.description
+                    for e in errors:
+                        self.memory.record_attempt(error_sig(e), applied_desc.get(e.file, ""))
+                except Exception as me:
+                    logger.warning("修复尝试记录失败（忽略）: %s", me)
+            if fixer.last_skipped_sigs:
+                note = "经验记忆：跳过 %d 条已知无效的规则修复（交 LLM 轮）" % len(fixer.last_skipped_sigs)
+                result.memory_notes.append(note)
+                log_lines.append(note)
             applied_count = sum(1 for a in actions if a.applied)
             log_lines.append("修复尝试: %d 个，应用 %d 个" % (len(actions), applied_count))
             for a in actions:
@@ -851,6 +930,15 @@ class BuildLoop:
 
         if result.status == "unknown":
             result.status = "failed"
+
+        # 经验记忆回填：尝试过的错误签名 → 最终是否消失（passed 或不再出现在最终错误集）
+        if self.memory is not None and attempted:
+            try:
+                final_sigs = {error_sig(e) for e in result.errors}
+                for sig in attempted:
+                    self.memory.record_outcome(sig, success=result.status == "passed" or sig not in final_sigs)
+            except Exception as e:
+                logger.warning("修复经验回填失败（忽略）: %s", e)
 
         result.build_log = "\n".join(log_lines) + "\n"
         return result
