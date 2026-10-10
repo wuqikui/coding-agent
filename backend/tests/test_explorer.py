@@ -113,14 +113,17 @@ def _patch_call_llm(script, monkeypatch_like=None):
     """按脚本顺序返回 call_llm 输出。返回 (fake, 还原函数)。"""
     calls = {"n": 0}
 
-    async def fake_call_llm(router, user_id, role, system, user, max_tokens=2048):
+    seen_kwargs: dict = {}
+
+    async def fake_call_llm(router, user_id, role, system, user, max_tokens=2048, **kwargs):
+        seen_kwargs.update(kwargs)
         idx = min(calls["n"], len(script) - 1)
         calls["n"] += 1
         return script[idx]
 
     original = explorer_mod._common.call_llm
     explorer_mod._common.call_llm = fake_call_llm
-    return calls, lambda: setattr(explorer_mod._common, "call_llm", original)
+    return calls, lambda: setattr(explorer_mod._common, "call_llm", original), seen_kwargs
 
 
 def test_run_exploration_scripted_flow():
@@ -133,12 +136,13 @@ def test_run_exploration_scripted_flow():
         '{"tool": "read", "args": {"path": "src/calc.py"}}',
         '{"tool": "finish", "args": {"summary": "已有 add 函数，测试从 src.calc 导入"}}',
     ]
-    _calls, restore = _patch_call_llm(script)
+    _calls, restore, seen = _patch_call_llm(script)
     try:
         result = _run(run_exploration(_FakeRouter(), "u1", "dev", "写一个乘法", corpus))
     finally:
         restore()
     assert result["status"] == "ok", result
+    assert seen.get("temperature") == 0.1, "探索循环应使用低温 0.1（工具 JSON 格式敏感）"
     assert result["rounds"] == 3
     assert [t["tool"] for t in result["tool_calls"]] == ["glob", "read"]
     assert result["files_read"] == ["src/calc.py"]
@@ -149,7 +153,7 @@ def test_run_exploration_scripted_flow():
 def test_run_exploration_invalid_output_degrades():
     corpus = ExploreCorpus({"a.py": "x = 1\n"})
     script = ["这不是 JSON（mock 模板输出）", "仍然不是 JSON"]
-    _calls, restore = _patch_call_llm(script)
+    _calls, restore, _seen = _patch_call_llm(script)
     try:
         result = _run(run_exploration(_FakeRouter(), "u1", "dev", "q", corpus))
     finally:
@@ -179,7 +183,7 @@ def _base_state(**overrides):
 
 def test_explorer_node_with_corpus():
     script = ['{"tool": "finish", "args": {"summary": "发现既有 UserService 约定"}}']
-    _calls, restore = _patch_call_llm(script)
+    _calls, restore, _seen = _patch_call_llm(script)
     try:
         state = _base_state(
             knowledge_context={"code": [{"filename": "legacy.py", "content": "class UserService:\n    pass\n"}]},

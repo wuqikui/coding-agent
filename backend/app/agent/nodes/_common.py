@@ -24,6 +24,19 @@ def make_messages(system: str, user: str) -> List[Dict[str, str]]:
     ]
 
 
+def _default_temperature() -> float:
+    """管线默认采样温度（.env 的 AGENT_TEMPERATURE 可覆盖）。
+
+    coding 场景求稳：默认 0.2（低温降低 JSON 格式损坏与输出漂移；
+    幻觉的最终防线是编译/测试验证闭环，温度只是辅助手段）。
+    """
+    try:
+        from app.config import get_settings
+        return get_settings().AGENT_TEMPERATURE
+    except Exception:
+        return 0.2
+
+
 async def call_llm(
     router: Any,
     user_id: str,
@@ -31,8 +44,16 @@ async def call_llm(
     system: str,
     user: str,
     max_tokens: int = 2048,
+    temperature: Optional[float] = None,
 ) -> str:
-    """调用 GatewayRouter.chat（非流式），返回纯文本。"""
+    """调用 GatewayRouter.chat（非流式），返回纯文本。
+
+    temperature: 采样温度。None 时取 settings.AGENT_TEMPERATURE；
+    各节点按语义显式传入（规划 0.2 / 探索 0.1 / 架构 0.3 /
+    生成 0.2 / 修复轮 0.0）。
+    """
+    if temperature is None:
+        temperature = _default_temperature()
     msgs = make_messages(system, user)
     text = await router.chat(
         user_id=user_id,
@@ -40,6 +61,7 @@ async def call_llm(
         messages=msgs,
         max_tokens=max_tokens,
         stream=False,
+        temperature=temperature,
     )
     return text or ""
 

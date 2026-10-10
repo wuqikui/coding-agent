@@ -28,7 +28,7 @@ async def plan_node(state: AgentState) -> Dict[str, Any]:
 
     router = get_gateway_router()
     user_prompt = "用户需求：%s\n\n请输出规划 JSON。" % user_query
-    raw = await _common.call_llm(router, user_id, role, _SYSTEM, user_prompt, max_tokens=512)
+    raw = await _common.call_llm(router, user_id, role, _SYSTEM, user_prompt, max_tokens=512, temperature=0.2)
 
     intent = ""
     plan: list = []

@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     # --- 日志 ---
     LOG_LEVEL: str = "INFO"
 
+    # --- Agent 采样温度 ---
+    # 管线默认温度（coding 求稳取低温）；修复轮固定 0.0，Chat 对话仍为 0.7
+    AGENT_TEMPERATURE: float = 0.2
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"

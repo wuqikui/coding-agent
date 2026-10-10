@@ -38,9 +38,10 @@ async def generator_node(state: AgentState) -> Dict[str, Any]:
     build_log = state.get("build_log", "")
     prev_status = state.get("status", "")
 
-    # 修复重入计数
+    # 修复重入计数；修复轮温度固定 0.0（修 bug 不要创意），正常生成 0.2
     is_fix = prev_status == "failed"
     fix_rounds = int(state.get("fix_rounds", 0)) + (1 if is_fix else 0)
+    gen_temperature = 0.0 if is_fix else 0.2
 
     router = get_gateway_router()
     exploration = state.get("exploration", {}) or {}
@@ -65,7 +66,7 @@ async def generator_node(state: AgentState) -> Dict[str, Any]:
     if is_fix and build_log:
         user_prompt += "\n上一轮构建日志（请据此修复）：\n%s\n" % build_log[:2000]
 
-    raw = await _common.call_llm(router, user_id, role, _SYSTEM, user_prompt, max_tokens=4096)
+    raw = await _common.call_llm(router, user_id, role, _SYSTEM, user_prompt, max_tokens=4096, temperature=gen_temperature)
 
     generated = _build_generated(raw, file_tree, primary_language or "python", project_name or "generated_project")
 

@@ -244,7 +244,8 @@ async def run_exploration(
         )
         try:
             raw = await _common.call_llm(
-                router, user_id, role, _SYSTEM, user_prompt, max_tokens=512
+                router, user_id, role, _SYSTEM, user_prompt,
+                max_tokens=512, temperature=0.1,  # 工具调用 JSON 格式敏感，低温
             )
         except Exception as e:
             result["status"] = "degraded"

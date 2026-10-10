@@ -53,7 +53,7 @@ async def architect_node(state: AgentState) -> Dict[str, Any]:
         len(kb_hint.get("dataapi", []) or []),
         exp_part,
     )
-    raw = await _common.call_llm(router, user_id, role, _SYSTEM, user_prompt, max_tokens=1024)
+    raw = await _common.call_llm(router, user_id, role, _SYSTEM, user_prompt, max_tokens=1024, temperature=0.3)
 
     architecture: Dict[str, Any] = {}
     file_tree: list = []
