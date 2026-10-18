@@ -15,6 +15,7 @@ def get_audit_logger() -> AuditLogger:
 from typing import Optional  # noqa: E402
 
 from fastapi import Depends, Request  # noqa: E402
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer  # noqa: E402
 
 from app.auth.jwt import verify_token  # noqa: E402
 from app.auth.models import User  # noqa: E402
@@ -22,13 +23,23 @@ from app.core.exceptions import AuthError, ForbiddenError  # noqa: E402
 from app.models.db import async_session  # noqa: E402
 
 
-async def get_current_user(request: Request) -> User:
+# 向 OpenAPI 声明 Bearer 安全方案：Swagger UI 才会渲染右上角 Authorize 按钮。
+# auto_error=False 保持原有语义：缺失/格式错误由我们抛统一 AuthError（401）。
+bearer_scheme = HTTPBearer(auto_error=False, description="JWT Bearer 令牌（登录接口获取）")
+
+
+async def get_current_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+) -> User:
     """从 Authorization 头解析 Bearer 令牌，验证后查 DB 返回 User。
 
     无 token 或无效返回 401。函数内部用 async_session 直接查 DB，
     而非 get_session 依赖注入（适用于非路由直接注入的场景）。
     """
     auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer ") and credentials is not None:
+        auth_header = "Bearer %s" % credentials.credentials
     if not auth_header.startswith("Bearer "):
         raise AuthError("缺少或无效的认证头")
     token = auth_header[len("Bearer "):].strip()
@@ -60,9 +71,14 @@ def require_role(*roles: str):
     return _checker
 
 
-async def get_current_user_optional(request: Request) -> Optional[User]:
+async def get_current_user_optional(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+) -> Optional[User]:
     """可选鉴权：有合法令牌返回 User，否则 None（登录页等公开接口可用）。"""
     auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer ") and credentials is not None:
+        auth_header = "Bearer %s" % credentials.credentials
     if not auth_header.startswith("Bearer "):
         return None
     token = auth_header[len("Bearer "):].strip()

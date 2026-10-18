@@ -24,7 +24,21 @@ from app.agent.build_loop import (
     CompileErrorParser,
     reset_build_loop_for_test,
 )
+from app.agent.fix_memory import FixMemory
 from app.config import get_settings
+
+
+class _TmpMemory:
+    """测试用临时经验库（用完关闭，避免 Windows 句柄锁目录）。"""
+
+    def __init__(self, root: Path):
+        self.mem = FixMemory(str(root / "fix_memory.db"))
+
+    def __enter__(self):
+        return self.mem
+
+    def __exit__(self, *args):
+        self.mem.close()
 
 
 # ============================================================================
@@ -314,9 +328,10 @@ def test_build_loop_log_contains_rounds_and_errors():
             encoding="utf-8",
         )
         reset_build_loop_for_test()
-        loop = BuildLoop()
-        import asyncio
-        result = asyncio.run(loop.run(root, ["main.py"]))
+        with _TmpMemory(root) as mem:  # 隔离：不可修复错误不污染全局经验库
+            loop = BuildLoop(memory=mem)
+            import asyncio
+            result = asyncio.run(loop.run(root, ["main.py"]))
         print("  status=%s rounds=%d errors=%d" % (result.status, result.rounds, len(result.errors)))
         # 日志必含关键字段
         assert "工程循环" in result.build_log
@@ -474,9 +489,10 @@ def test_build_loop_python_syntax_fix_roundtrip():
         )
         (root / "requirements.txt").write_text("# deps\n", encoding="utf-8")
         reset_build_loop_for_test()
-        loop = BuildLoop()
-        import asyncio
-        result = asyncio.run(loop.run(root, ["main.py", "requirements.txt"]))
+        with _TmpMemory(root) as mem:  # 隔离经验库：不读不污染全局 fix_memory.db
+            loop = BuildLoop(memory=mem)
+            import asyncio
+            result = asyncio.run(loop.run(root, ["main.py", "requirements.txt"]))
         print("  status=%s rounds=%d fixes=%d" % (
             result.status, result.rounds, len([f for f in result.fixes if f.applied])))
         assert result.status == "passed", "修复后应通过，实际 %s" % result.status
@@ -495,9 +511,10 @@ def test_build_loop_python_missing_dep_reports_failed():
             "import %s\n\nprint('ok')\n" % pkg, encoding="utf-8"
         )
         reset_build_loop_for_test()
-        loop = BuildLoop()
-        import asyncio
-        result = asyncio.run(loop.run(root, ["main.py"]))
+        with _TmpMemory(root) as mem:
+            loop = BuildLoop(memory=mem)
+            import asyncio
+            result = asyncio.run(loop.run(root, ["main.py"]))
         print("  status=%s rounds=%d fixes=%d errors=%d" % (
             result.status, result.rounds,
             len([f for f in result.fixes if f.applied]), len(result.errors)))
@@ -521,9 +538,10 @@ def test_build_loop_python_pytest_stage():
             encoding="utf-8",
         )
         reset_build_loop_for_test()
-        loop = BuildLoop()
-        import asyncio
-        result = asyncio.run(loop.run(root, ["calc.py", "tests/test_calc.py"]))
+        with _TmpMemory(root) as mem:
+            loop = BuildLoop(memory=mem)
+            import asyncio
+            result = asyncio.run(loop.run(root, ["calc.py", "tests/test_calc.py"]))
         print("  status=%s rounds=%d" % (result.status, result.rounds))
         assert result.status == "passed", result.build_log[-500:]
         assert "pytest 通过" in result.build_log, "日志应记录 pytest 段"

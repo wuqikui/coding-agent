@@ -107,7 +107,13 @@ class FixMemory:
     # ---- 查询 ----
 
     def lookup(self, sig: str) -> Optional[Dict[str, Any]]:
-        """查询经验记录。返回 {applied_count, success_count, known_bad} 或 None。"""
+        """查询经验记录。返回 {applied_count, success_count, known_bad} 或 None。
+
+        known_bad 语义（重要）：仅当「失败 >= KNOWN_BAD_MIN_FAILURES 次 且 从未成功过」
+        才判定。不能用 applied-success>=N：泛化 message（如 SyntaxError: invalid syntax）
+        会把可修复与不可修复的近亲错误混入同一签名统计，历史失败不应否决历史上
+        证明有效的修复。
+        """
         with self._lock:
             row = self._conn.execute(
                 "SELECT applied_count, success_count, fix_desc FROM fix_history WHERE sig = ?",
@@ -117,11 +123,12 @@ class FixMemory:
             return None
         applied = int(row["applied_count"] or 0)
         success = int(row["success_count"] or 0)
+        known_bad = applied >= self.KNOWN_BAD_MIN_FAILURES and success == 0
         return {
             "fix_desc": row["fix_desc"] or "",
             "applied_count": applied,
             "success_count": success,
-            "known_bad": applied - success >= self.KNOWN_BAD_MIN_FAILURES,
+            "known_bad": known_bad,
         }
 
     def known_bad_sigs(self, sigs: list) -> Dict[str, Dict[str, Any]]:
@@ -151,7 +158,7 @@ class FixMemory:
                 "fix_desc": r["fix_desc"],
                 "applied_count": applied,
                 "success_count": success,
-                "known_bad": applied - success >= self.KNOWN_BAD_MIN_FAILURES,
+                "known_bad": applied >= self.KNOWN_BAD_MIN_FAILURES and success == 0,
             })
         return {"total": int(total or 0), "entries": entries}
 

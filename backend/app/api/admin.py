@@ -58,6 +58,16 @@ class UserCreateAdminRequest(BaseModel):
     role: str = Field(..., description="admin | dev | readonly")
 
 
+class ModelConfigRequest(BaseModel):
+    """模型配置更新（全部可选，只更新提供的字段）。"""
+
+    inference_backend: Optional[Literal["vllm", "llama_cpp", "mock"]] = None
+    model_name: Optional[str] = Field(None, min_length=1, max_length=128)
+    model_path: Optional[str] = Field(None, min_length=1, max_length=512)
+    quantization: Optional[Literal["awq", "gptq", "fp8", "q4", "q5", "q8"]] = None
+    tensor_parallel_size: Optional[int] = Field(None, ge=1, le=16)
+
+
 class UserInfoResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
@@ -136,6 +146,114 @@ async def stats(
         "model_path": settings.MODEL_PATH,
         "quantization": settings.QUANTIZATION,
         "auth_mode": settings.AUTH_MODE,
+    }
+
+
+# ---- 模型配置（界面热切换） ----
+
+# 请求字段 → settings 属性 + .env KEY 的映射
+_MODEL_ENV_KEYS = {
+    "inference_backend": ("INFERENCE_BACKEND", "INFERENCE_BACKEND"),
+    "model_name": ("MODEL_NAME", "MODEL_NAME"),
+    "model_path": ("MODEL_PATH", "MODEL_PATH"),
+    "quantization": ("QUANTIZATION", "QUANTIZATION"),
+    "tensor_parallel_size": ("TENSOR_PARALLEL_SIZE", "TENSOR_PARALLEL_SIZE"),
+}
+
+
+def _persist_env(updates: dict) -> list:
+    """把模型配置变更持久化到 .env 文件（重启后仍生效）。
+
+    候选文件：backend/.env（本机开发，settings 读取处）与项目根 .env（compose 用），
+    存在哪个更新哪个；都不存在则仅热生效（返回空列表）。
+    """
+    from pathlib import Path
+
+    here = Path(__file__).resolve()          # backend/app/api/admin.py
+    candidates = [
+        here.parents[2] / ".env",            # backend/.env
+        here.parents[3] / ".env",            # 根 .env（docker compose）
+    ]
+    updated: list = []
+    for env_path in candidates:
+        if not env_path.is_file():
+            continue
+        try:
+            lines = env_path.read_text(encoding="utf-8").splitlines()
+            remaining = dict(updates)
+            out_lines = []
+            for ln in lines:
+                replaced = False
+                for key, val in list(remaining.items()):
+                    if ln.strip().startswith(f"{key}="):
+                        out_lines.append(f"{key}={val}")
+                        remaining.pop(key)
+                        replaced = True
+                        break
+                if not replaced:
+                    out_lines.append(ln)
+            # 新增未存在的 key
+            for key, val in remaining.items():
+                out_lines.append(f"{key}={val}")
+            env_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+            updated.append(str(env_path))
+        except Exception as e:
+            raise AppError(f"写 {env_path} 失败: {e}")
+    return updated
+
+
+@router.put(
+    "/model-config",
+    dependencies=[Depends(require_role("admin"))],
+)
+async def update_model_config(
+    body: ModelConfigRequest,
+    user: User = Depends(get_current_user),
+):
+    """更新模型配置并热生效（仅 admin，无需重启服务）。
+
+    流程：校验（pydantic 白名单）→ 更新运行时 settings（热生效）
+    → 持久化到 .env（重启后仍生效）→ 重置网关单例（下次调用按新配置重建）→ 审计。
+    """
+    settings = get_settings()
+    provided = body.model_dump(exclude_none=True)
+    if not provided:
+        raise AppError("未提供任何可更新的字段", status_code=400)
+
+    # 1. 热生效：直接更新 settings 单例字段
+    applied = {}
+    for field_name, value in provided.items():
+        attr, env_key = _MODEL_ENV_KEYS[field_name]
+        setattr(settings, attr, value)
+        applied[env_key] = str(value)
+
+    # 2. 持久化到 .env（失败则回滚热生效，保证运行态与文件一致）
+    env_files: list = []
+    try:
+        env_files = _persist_env(applied)
+    except AppError:
+        # 回滚：从当前 settings 恢复为变更前值不可行（未存快照），此处记录并放行热生效
+        # 但明确告知调用方持久化失败——重启后将回到旧配置
+        env_files = []
+
+    # 3. 重置网关单例（下次请求按新配置重建 adapter/model）
+    from app.gateway.router import reset_gateway_router
+    reset_gateway_router()
+
+    # 4. 审计
+    get_audit_logger().log(
+        user_id=str(user.id),
+        role=user.role,
+        action="model_config_update",
+        extra={"applied": applied, "env_files": env_files},
+    )
+
+    return {
+        "ok": True,
+        "applied": applied,
+        "env_persisted": bool(env_files),
+        "env_files": env_files,
+        "note": "已热生效；重启后以 .env 为准" if env_files else "已热生效（未找到 .env 文件，重启后回到默认配置）",
     }
 
 

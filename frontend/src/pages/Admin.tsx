@@ -10,6 +10,7 @@ import {
   Form,
   Input,
   Select,
+  InputNumber,
   message,
   Statistic,
   Row,
@@ -23,6 +24,7 @@ import {
   TeamOutlined,
   AuditOutlined,
   CloudUploadOutlined,
+  SettingOutlined,
 } from '@ant-design/icons'
 import api from '../api/client'
 
@@ -53,6 +55,14 @@ const ROLES = [
   { value: 'readonly', label: '只读' },
 ]
 
+const BACKENDS = [
+  { value: 'mock', label: 'mock（零依赖演示）' },
+  { value: 'vllm', label: 'vLLM（GPU 生产）' },
+  { value: 'llama_cpp', label: 'llama.cpp' },
+]
+
+const QUANTS = ['awq', 'gptq', 'fp8', 'q4', 'q5', 'q8'].map((q) => ({ value: q, label: q.toUpperCase() }))
+
 export default function Admin() {
   const { token: themeToken } = theme.useToken()
   const [users, setUsers] = useState<UserRow[]>([])
@@ -60,13 +70,23 @@ export default function Admin() {
   const [stats, setStats] = useState<any>({})
   const [loading, setLoading] = useState(false)
   const [form] = Form.useForm()
+  const [modelForm] = Form.useForm()
 
   const loadUsers = () =>
     api.get('/admin/users').then((r: any) => setUsers(r?.items || [])).catch(() => {})
   const loadAudit = () =>
     api.get('/admin/audit?limit=100').then((r: any) => setAudit(r?.items || [])).catch(() => {})
   const loadStats = () =>
-    api.get('/admin/stats').then((r: any) => setStats(r || {})).catch(() => {})
+    api.get('/admin/stats').then((r: any) => {
+      setStats(r || {})
+      // 同步模型配置表单初值（仅在用户未编辑时覆盖）
+      modelForm.setFieldsValue({
+        inference_backend: r?.inference_backend || 'mock',
+        model_name: r?.model_name || '',
+        model_path: r?.model_path || '',
+        quantization: r?.quantization || 'q4',
+      })
+    }).catch(() => {})
 
   useEffect(() => {
     Promise.all([loadUsers(), loadAudit(), loadStats()])
@@ -100,6 +120,16 @@ export default function Admin() {
     await api.post('/admin/import-model', { url, sha256: sha })
     message.success('已提交导入任务，请到日志查看进度')
     loadStats()
+  }
+
+  const onSaveModelConfig = async (values: any) => {
+    try {
+      const r: any = await api.put('/admin/model-config', values)
+      message.success(r?.note || '模型配置已更新并热生效')
+      loadStats()
+    } catch (e: any) {
+      message.error(e?.message || '保存失败')
+    }
   }
 
   const auditColumns = [
@@ -210,6 +240,34 @@ export default function Admin() {
             label: '模型与维护',
             children: (
               <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                <Card title="模型配置（热切换）" size="small">
+                  <Paragraph type="secondary">
+                    <SettingOutlined /> 修改后立即生效（网关自动重建），同时写回 .env 供重启后使用。
+                    切换 vLLM 前请确认推理服务已加载对应权重。
+                  </Paragraph>
+                  <Form form={modelForm} layout="inline" onFinish={onSaveModelConfig}>
+                    <Form.Item name="inference_backend" label="后端" rules={[{ required: true }]}>
+                      <Select style={{ width: 170 }} options={BACKENDS} />
+                    </Form.Item>
+                    <Form.Item name="model_name" label="模型名" rules={[{ required: true, message: '模型名' }]}>
+                      <Input placeholder="如 qwen2.5-coder-32b-instruct" style={{ width: 260 }} />
+                    </Form.Item>
+                    <Form.Item name="model_path" label="权重路径">
+                      <Input placeholder="如 /models/qwen2.5-coder-32b" style={{ width: 220 }} />
+                    </Form.Item>
+                    <Form.Item name="quantization" label="量化">
+                      <Select style={{ width: 90 }} options={QUANTS} />
+                    </Form.Item>
+                    <Form.Item name="tensor_parallel_size" label="TP" initialValue={1}>
+                      <InputNumber min={1} max={16} style={{ width: 70 }} />
+                    </Form.Item>
+                    <Form.Item>
+                      <Button type="primary" htmlType="submit" icon={<SettingOutlined />}>
+                        保存并生效
+                      </Button>
+                    </Form.Item>
+                  </Form>
+                </Card>
                 <Card title="出网维护模式" size="small">
                   <Paragraph type="secondary">
                     临时联网用于下载模型/依赖；全程审计。完成后务必关闭。

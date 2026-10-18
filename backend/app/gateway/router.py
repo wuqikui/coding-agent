@@ -238,3 +238,13 @@ def get_gateway_router() -> GatewayRouter:
     if _router_instance is None:
         _router_instance = GatewayRouter()
     return _router_instance
+
+
+def reset_gateway_router() -> None:
+    """重置网关单例（管理员切换模型配置后调用，下次调用 get_gateway_router 重建）。
+
+    注意：get_settings 是 lru_cache 单例，本函数配合「直接改 settings 字段」
+    实现热生效——重建的 GatewayRouter 从同一 settings 对象读取新值。
+    """
+    global _router_instance
+    _router_instance = None
