@@ -32,9 +32,10 @@ def authenticate_ldap(username: str, password: str) -> bool:
     if not settings.LDAP_URL:
         raise LDAPNotConfiguredError("未配置 LDAP_URL")
 
-    # 用户过滤器中的 {username} 替换为实际用户名
-    user_filter = settings.LDAP_USER_FILTER.replace("{username}", username)
-    server = ldap3.Server(settings.LDAP_URL)
+    from ldap3.utils.conv import escape_filter_chars
+
+    user_filter = settings.LDAP_USER_FILTER.replace("{username}", escape_filter_chars(username))
+    server = ldap3.Server(settings.LDAP_URL, connect_timeout=5)
 
     # 1. 绑定账号搜索用户 DN
     try:
@@ -43,13 +44,14 @@ def authenticate_ldap(username: str, password: str) -> bool:
             user=settings.LDAP_BIND_DN,
             password=settings.LDAP_BIND_PASSWORD,
             auto_bind=True,
+            receive_timeout=10,
         ) as conn:
             found = conn.search(
                 search_base=settings.LDAP_BASE_DN,
                 search_filter=user_filter,
                 attributes=["dn"],
             )
-            if not found or not conn.entries:
+            if not found or len(conn.entries) != 1:
                 return False
             user_dn = conn.entries[0].entry_dn
     except Exception:
@@ -62,6 +64,7 @@ def authenticate_ldap(username: str, password: str) -> bool:
             user=user_dn,
             password=password,
             auto_bind=True,
+            receive_timeout=10,
         ):
             return True
     except Exception:

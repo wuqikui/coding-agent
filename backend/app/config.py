@@ -1,13 +1,17 @@
 """全局配置 - 全部从 .env 读取，无硬编码路径。"""
 from pathlib import Path
-from pydantic_settings import BaseSettings
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
     # --- 服务端口 ---
     BACKEND_PORT: int = 8000
     INFERENCE_PORT: int = 8001
+    INFERENCE_BASE_URL: str = ""
 
     # --- 数据库 ---
     DATABASE_URL: str = "sqlite:///./data/app.db"
@@ -15,7 +19,11 @@ class Settings(BaseSettings):
     AUDIT_HASH_SEED: str = "genesis-block-seed"
 
     # --- 模型推理 ---
-    INFERENCE_BACKEND: str = "mock"  # vllm | llama_cpp | mock
+    INFERENCE_BACKEND: str = "mock"  # vllm | llama_cpp | cloud | mock
+    ALLOW_CLOUD_INFERENCE: bool = False
+    CLOUD_MODEL_BASE_URL: str = ""
+    CLOUD_MODEL_API_KEY: SecretStr = SecretStr("")
+    CLOUD_MODEL_ALLOWED_HOSTS: str = ""
     MODEL_NAME: str = "qwen2.5-coder-32b-instruct"
     MODEL_PATH: str = "/models/qwen2.5-coder-32b"
     QUANTIZATION: str = "q4"  # awq | gptq | fp8 | q4 | q5 | q8
@@ -70,10 +78,6 @@ class Settings(BaseSettings):
 
     # --- 修复经验记忆 ---
     FIX_MEMORY_PATH: str = "./data/fix_memory.db"
-
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
 
     def ensure_dirs(self):
         """确保所有运行时目录存在。"""

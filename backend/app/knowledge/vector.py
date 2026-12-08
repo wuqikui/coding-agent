@@ -85,13 +85,17 @@ class _InMemoryCollection:
         with self._lock:
             return len(self._docs)
 
+    def get(self, *, ids: List[str], include: List[str]) -> Dict[str, List[str]]:
+        with self._lock:
+            present = set(self._ids)
+            return {"ids": [item for item in ids if item in present]}
+
 
 class VectorStore:
     """四库隔离的向量存储。每个 channel 一个独立 collection。"""
 
     def __init__(self) -> None:
         settings = get_settings()
-        self._settings = settings
         self._embedder = Embedder()
         self._collections: Dict[str, Any] = {}
         self._client: Any = None
@@ -116,6 +120,10 @@ class VectorStore:
 
         backend = "chromadb" if self._client is not None else "memory-fallback"
         logger.info("VectorStore 初始化完成 (backend=%s, channels=%d)", backend, len(self._collections))
+
+    @property
+    def embedder(self) -> Embedder:
+        return self._embedder
 
     def _get_or_create_collection(self, channel: str) -> Any:
         """获取或创建一个 channel 的 collection。
@@ -184,6 +192,15 @@ class VectorStore:
             len(documents),
             type(collection).__name__,
         )
+
+    def existing_ids(self, channel: str, ids: List[str]) -> set[str]:
+        collection = self._ensure_channel(channel)
+        # 给持久后端分批传 ID，避免大批量入库的查询参数超限。
+        return {
+            doc_id
+            for start in range(0, len(ids), 500)
+            for doc_id in collection.get(ids=ids[start:start + 500], include=[])["ids"]
+        }
 
     def query(
         self,

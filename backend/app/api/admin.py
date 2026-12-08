@@ -8,15 +8,14 @@
 - GET    /audit            审计记录列表（只读）
 - GET    /users            列出所有用户
 - POST   /users            创建用户（后台管理面板版本，与 /api/auth/users 并存）
-
-注意：main.py 暂未 include 该 router，留给后续统一挂载：
-    from app.api.admin import router as admin_router
-    app.include_router(admin_router)
 """
 from __future__ import annotations
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import List, Literal, Optional
 
+from dotenv import set_key
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -26,7 +25,13 @@ from app.auth.local import hash_password
 from app.auth.models import ALL_ROLES, User
 from app.config import get_settings
 from app.core.exceptions import AppError
+from app.core.files import atomic_write_text
 from app.deps import get_audit_logger, get_current_user, require_role
+from app.gateway.adapters.openai_compatible import OpenAICompatibleAdapter
+from app.gateway.connection import (
+    PRESETS, ModelConnection, connection_path, load_connection, save_connection, validate_connection,
+)
+from app.gateway.router import get_gateway_router, reset_gateway_router
 from app.models.db import get_session
 from app.maintenance.guard import get_egress_guard
 from app.maintenance.importer import get_model_importer
@@ -62,8 +67,8 @@ class ModelConfigRequest(BaseModel):
     """模型配置更新（全部可选，只更新提供的字段）。"""
 
     inference_backend: Optional[Literal["vllm", "llama_cpp", "mock"]] = None
-    model_name: Optional[str] = Field(None, min_length=1, max_length=128)
-    model_path: Optional[str] = Field(None, min_length=1, max_length=512)
+    model_name: Optional[str] = Field(None, min_length=1, max_length=128, pattern=r"^[^\r\n]+$")
+    model_path: Optional[str] = Field(None, min_length=1, max_length=512, pattern=r"^[^\r\n]+$")
     quantization: Optional[Literal["awq", "gptq", "fp8", "q4", "q5", "q8"]] = None
     tensor_parallel_size: Optional[int] = Field(None, ge=1, le=16)
 
@@ -141,8 +146,8 @@ async def stats(
     guard = get_egress_guard()
     return {
         "maintenance_mode": guard.is_maintenance_active(),
-        "inference_backend": settings.INFERENCE_BACKEND,
-        "model_name": settings.MODEL_NAME,
+        "inference_backend": get_gateway_router().connection_status()["backend"],
+        "model_name": get_gateway_router().model_name,
         "model_path": settings.MODEL_PATH,
         "quantization": settings.QUANTIZATION,
         "auth_mode": settings.AUTH_MODE,
@@ -150,6 +155,75 @@ async def stats(
 
 
 # ---- 模型配置（界面热切换） ----
+
+def _current_connection() -> ModelConnection:
+    settings = get_settings()
+    profile = load_connection(settings)
+    if profile is not None:
+        return profile
+    if settings.INFERENCE_BACKEND == "cloud":
+        return ModelConnection(
+            mode="cloud", model_name=settings.MODEL_NAME,
+            base_url=settings.CLOUD_MODEL_BASE_URL, api_key=settings.CLOUD_MODEL_API_KEY,
+        )
+    if settings.INFERENCE_BACKEND in ("vllm", "llama_cpp"):
+        return ModelConnection(
+            mode="lan", model_name=settings.MODEL_NAME,
+            base_url=settings.INFERENCE_BASE_URL or f"http://localhost:{settings.INFERENCE_PORT}",
+        )
+    return ModelConnection(mode="mock")
+
+
+def _public_connection(profile: ModelConnection) -> dict:
+    return {
+        **profile.model_dump(exclude={"api_key"}),
+        "api_key_configured": bool(profile.api_key and profile.api_key.get_secret_value()),
+        "cloud_allowed": get_settings().ALLOW_CLOUD_INFERENCE,
+        "presets": [{"label": label, "base_url": url} for label, url in PRESETS.items()],
+    }
+
+
+@router.get("/model-connection", dependencies=[Depends(require_role("admin"))])
+async def get_model_connection():
+    try:
+        profile = _current_connection()
+    except AppError:
+        return {**_public_connection(ModelConnection(mode="mock")), "error": "已保存的配置无法读取，请重新配置。"}
+    return _public_connection(profile)
+
+
+def _prepare_connection(candidate: ModelConnection) -> ModelConnection:
+    try:
+        current = _current_connection()
+    except AppError:
+        current = None
+    if (
+        candidate.api_key is None and current and candidate.mode == current.mode
+        and candidate.base_url.strip().rstrip("/") == current.base_url.strip().rstrip("/")
+    ):
+        candidate = candidate.model_copy(update={"api_key": current.api_key})
+    return validate_connection(candidate, get_settings())
+
+
+@router.post("/model-connection/test", dependencies=[Depends(require_role("admin"))])
+async def test_model_connection(body: ModelConnection):
+    candidate = _prepare_connection(body)
+    if candidate.mode != "mock":
+        await OpenAICompatibleAdapter(candidate).test_connection()
+    return {"ok": True}
+
+
+@router.put("/model-connection", dependencies=[Depends(require_role("admin"))])
+async def update_model_connection(body: ModelConnection, user: User = Depends(get_current_user)):
+    # 测试操作独立于保存。旧任务继续使用启动时的连接。
+    candidate = _prepare_connection(body)
+    save_connection(get_settings(), candidate)
+    reset_gateway_router()
+    get_audit_logger().log(
+        user_id=str(user.id), role=user.role, action="model_connection_update", model=candidate.model_name,
+        extra={"connection_mode": candidate.mode},
+    )
+    return _public_connection(candidate)
 
 # 请求字段 → settings 属性 + .env KEY 的映射
 _MODEL_ENV_KEYS = {
@@ -162,45 +236,21 @@ _MODEL_ENV_KEYS = {
 
 
 def _persist_env(updates: dict) -> list:
-    """把模型配置变更持久化到 .env 文件（重启后仍生效）。
-
-    候选文件：backend/.env（本机开发，settings 读取处）与项目根 .env（compose 用），
-    存在哪个更新哪个；都不存在则仅热生效（返回空列表）。
-    """
-    from pathlib import Path
-
-    here = Path(__file__).resolve()          # backend/app/api/admin.py
-    candidates = [
-        here.parents[2] / ".env",            # backend/.env
-        here.parents[3] / ".env",            # 根 .env（docker compose）
-    ]
-    updated: list = []
-    for env_path in candidates:
-        if not env_path.is_file():
-            continue
-        try:
-            lines = env_path.read_text(encoding="utf-8").splitlines()
-            remaining = dict(updates)
-            out_lines = []
-            for ln in lines:
-                replaced = False
-                for key, val in list(remaining.items()):
-                    if ln.strip().startswith(f"{key}="):
-                        out_lines.append(f"{key}={val}")
-                        remaining.pop(key)
-                        replaced = True
-                        break
-                if not replaced:
-                    out_lines.append(ln)
-            # 新增未存在的 key
-            for key, val in remaining.items():
-                out_lines.append(f"{key}={val}")
-            env_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-            updated.append(str(env_path))
-        except Exception as e:
-            raise AppError(f"写 {env_path} 失败: {e}")
-    return updated
-
+    """原子更新当前服务读取的 .env。没有文件的部署保留进程内更新。"""
+    env_path = Path(".env")
+    if not env_path.is_file():
+        return []
+    env_path = env_path.resolve()
+    try:
+        with TemporaryDirectory() as directory:
+            staged = Path(directory) / ".env"
+            staged.write_bytes(env_path.read_bytes())
+            for key, value in updates.items():
+                set_key(staged, key, value)
+            atomic_write_text(env_path, staged.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError) as exc:
+        raise AppError("无法保存模型配置，运行配置保持原值", status_code=500) from exc
+    return [str(env_path)]
 
 @router.put(
     "/model-config",
@@ -210,34 +260,24 @@ async def update_model_config(
     body: ModelConfigRequest,
     user: User = Depends(get_current_user),
 ):
-    """更新模型配置并热生效（仅 admin，无需重启服务）。
-
-    流程：校验（pydantic 白名单）→ 更新运行时 settings（热生效）
-    → 持久化到 .env（重启后仍生效）→ 重置网关单例（下次调用按新配置重建）→ 审计。
-    """
+    """先保存配置，再更新网关使用的进程内设置。"""
     settings = get_settings()
     provided = body.model_dump(exclude_none=True)
     if not provided:
         raise AppError("未提供任何可更新的字段", status_code=400)
+    if {"inference_backend", "model_name"} & provided.keys() and connection_path(settings).exists():
+        raise AppError("此实例已使用模型连接配置，请在模型连接页面修改后端和模型名", status_code=409)
 
-    # 1. 热生效：直接更新 settings 单例字段
-    applied = {}
-    for field_name, value in provided.items():
-        attr, env_key = _MODEL_ENV_KEYS[field_name]
-        setattr(settings, attr, value)
-        applied[env_key] = str(value)
-
-    # 2. 持久化到 .env（失败则回滚热生效，保证运行态与文件一致）
-    env_files: list = []
-    try:
-        env_files = _persist_env(applied)
-    except AppError:
-        # 回滚：从当前 settings 恢复为变更前值不可行（未存快照），此处记录并放行热生效
-        # 但明确告知调用方持久化失败——重启后将回到旧配置
-        env_files = []
+    applied = {_MODEL_ENV_KEYS[name][1]: str(value) for name, value in provided.items()}
+    restart_fields = [
+        name for name in ("inference_backend", "model_path", "quantization", "tensor_parallel_size")
+        if name in provided and getattr(settings, _MODEL_ENV_KEYS[name][0]) != provided[name]
+    ]
+    env_files = _persist_env(applied)
+    for name, value in provided.items():
+        setattr(settings, _MODEL_ENV_KEYS[name][0], value)
 
     # 3. 重置网关单例（下次请求按新配置重建 adapter/model）
-    from app.gateway.router import reset_gateway_router
     reset_gateway_router()
 
     # 4. 审计
@@ -253,7 +293,10 @@ async def update_model_config(
         "applied": applied,
         "env_persisted": bool(env_files),
         "env_files": env_files,
-        "note": "已热生效；重启后以 .env 为准" if env_files else "已热生效（未找到 .env 文件，重启后回到默认配置）",
+        "restart_required_fields": restart_fields,
+        "note": ("已保存到 .env，网关配置已更新。" if env_files else "网关配置已更新，仅在当前进程生效。")
+        + ("推理后端、模型路径、量化或并行参数的变更需在推理服务部署中应用，并重启推理服务。"
+           if restart_fields else ""),
     }
 
 
@@ -326,10 +369,3 @@ async def create_user(
         },
     )
     return UserInfoResponse.model_validate(user)
-
-
-# ---- 路由挂载说明 ----
-# main.py 暂未 include 该 router，请在 main.py 中追加：
-#     from app.api.admin import router as admin_router
-#     app.include_router(admin_router)
-# 即可生效。当前约束要求不修改 main.py，故留给后续统一挂载。

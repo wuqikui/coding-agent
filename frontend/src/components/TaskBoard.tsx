@@ -10,7 +10,7 @@ import type { ChatMessage } from '../store/chat'
 
 const { Text, Paragraph } = Typography
 
-type StepStatus = 'pending' | 'running' | 'success' | 'failed'
+type StepStatus = 'pending' | 'running' | 'success' | 'failed' | 'skipped' | 'partial'
 
 interface Step {
   title: string
@@ -19,7 +19,7 @@ interface Step {
 }
 
 /** 从消息 meta 推导工程循环步骤。 */
-function deriveSteps(messages: ChatMessage[]): Step[] {
+function deriveSteps(messages: ChatMessage[], isStreaming: boolean): Step[] {
   const steps: Step[] = []
 
   for (const m of messages) {
@@ -32,18 +32,26 @@ function deriveSteps(messages: ChatMessage[]): Step[] {
         status: 'success',
       })
     }
-    if (m.meta.build_log) {
-      const rounds = m.meta.fix_rounds ?? 0
+    if (m.meta.build_status) {
+      const rounds = m.meta.rounds ?? 0
+      const buildStatus = m.meta.build_status
+      const status: StepStatus = buildStatus === 'passed' ? 'success'
+        : buildStatus === 'failed' || buildStatus === 'partial' ? buildStatus : 'skipped'
       steps.push({
-        title: `工程循环${rounds > 0 ? `（修复 ${rounds} 轮）` : ''}`,
-        description: '真实编译 + 自动修复',
-        status: rounds > 0 ? (rounds >= 5 ? 'failed' : 'success') : 'success',
+        title: `工程循环${rounds > 0 ? `（构建 ${rounds} 轮）` : ''}`,
+        description: m.meta.build_components?.map(({ type, path, status }) => (
+          `${type} (${path}) ${status === 'passed' ? '通过' : status === 'failed' ? '失败' : '未验证'}`
+        )).join(' · '),
+        status,
       })
     }
   }
 
   const last = messages[messages.length - 1]
-  if (last?.role === 'assistant' && last.content && !last.meta?.build_log) {
+  if (last?.meta?.status === 'write_failed' || (last?.meta?.status === 'failed' && !last.meta.build_status)) {
+    steps.push({ title: '生成失败', status: 'failed' })
+  }
+  if (isStreaming && last?.role === 'assistant') {
     steps.push({ title: '生成中', description: last.content.slice(0, 60), status: 'running' })
   }
 
@@ -74,6 +82,8 @@ function stepColor(status: StepStatus) {
       return 'red'
     case 'running':
       return 'blue'
+    case 'partial':
+      return 'orange'
     default:
       return 'default'
   }
@@ -82,11 +92,12 @@ function stepColor(status: StepStatus) {
 interface Props {
   messages: ChatMessage[]
   projectId: string | null
+  isStreaming: boolean
 }
 
-export default function TaskBoard({ messages, projectId }: Props) {
+export default function TaskBoard({ messages, projectId, isStreaming }: Props) {
   const { token: themeToken } = theme.useToken()
-  const steps = deriveSteps(messages)
+  const steps = deriveSteps(messages, isStreaming)
 
   return (
     <Card
@@ -110,7 +121,7 @@ export default function TaskBoard({ messages, projectId }: Props) {
               <div>
                 <Text strong>{s.title}</Text>
                 <div>
-                  <Tag color={stepColor(s.status)}>{s.status.toUpperCase()}</Tag>
+                  <Tag color={stepColor(s.status)}>{s.status === 'partial' ? '部分通过' : s.status.toUpperCase()}</Tag>
                 </div>
                 {s.description && (
                   <Paragraph type="secondary" style={{ marginTop: 4, marginBottom: 0, fontSize: 12 }}>

@@ -17,9 +17,10 @@
 from __future__ import annotations
 
 import logging
+import ast
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List
 
 logger = logging.getLogger("agent.style")
 
@@ -461,46 +462,27 @@ def auto_rewrite(
     profile: CodeStyleProfile,
     language: str,
 ) -> RewriteResult:
-    """按既有风格最小化重写生成代码。
-
-    保守策略：只做安全且可逆的修改：
-    - 缩进转换（tab<->space）
-    - 函数命名转换（snake_case<->camelCase）
-    - 行长不强制改（仅记录）
-    """
-    if not content:
+    """只应用可以通过 Python 语法树等价性验证的缩进转换。"""
+    if language != "python" or not content:
         return RewriteResult(content=content)
-    applied: List[str] = []
-    skipped: List[str] = []
-    new_content = content
 
-    # 1. 缩进转换
     if profile.indent == "tab":
-        # 4 空格 → tab
-        new = _convert_spaces_to_tabs(new_content, 4)
-        if new != new_content:
-            applied.append("缩进 4 空格 → tab")
-            new_content = new
-    elif isinstance(profile.indent, int):
-        # tab → N 空格
-        new = _convert_tabs_to_spaces(new_content, profile.indent)
-        if new != new_content:
-            applied.append("缩进 tab → %d 空格" % profile.indent)
-            new_content = new
-        # 修正"非 N 倍数"的前导空格（保守：只处理明显的 4→2 或 2→4）
-        new = _normalize_space_indent(new_content, profile.indent)
-        if new != new_content:
-            applied.append("缩进规范化为 %d 空格倍数" % profile.indent)
-            new_content = new
+        candidate = _convert_spaces_to_tabs(content, 4)
+        description = "缩进 4 空格 → tab"
+    elif isinstance(profile.indent, int) and profile.indent > 0:
+        candidate = _convert_tabs_to_spaces(content, profile.indent)
+        description = "缩进 tab → %d 空格" % profile.indent
+    else:
+        return RewriteResult(content=content)
 
-    # 2. 命名转换（C/C++/Java/JS/TS/Python 函数定义；目标 snake_case 或 camelCase）
-    if language in ("cpp", "java", "javascript", "ts", "python") and profile.naming in ("camelCase", "snake_case"):
-        new = _convert_function_naming(new_content, profile.naming, language)
-        if new != new_content:
-            applied.append("函数命名 → %s" % profile.naming)
-            new_content = new
-
-    return RewriteResult(content=new_content, applied=applied, skipped=skipped)
+    if candidate == content:
+        return RewriteResult(content=content)
+    try:
+        if ast.dump(ast.parse(candidate)) == ast.dump(ast.parse(content)):
+            return RewriteResult(content=candidate, applied=[description])
+    except (SyntaxError, ValueError, RecursionError):
+        pass
+    return RewriteResult(content=content, skipped=["缩进转换会影响 Python 语法或语义"])
 
 
 def _convert_spaces_to_tabs(content: str, tab_width: int) -> str:
@@ -533,92 +515,3 @@ def _convert_tabs_to_spaces(content: str, tab_width: int) -> str:
         new_leading = leading.replace("\t", " " * tab_width)
         out.append(new_leading + rest)
     return "\n".join(out)
-
-
-def _normalize_space_indent(content: str, expected: int) -> str:
-    """把行首缩进规整为 expected 的倍数（不破坏结构，保守版：只处理 4↔2）。"""
-    # 仅当 expected 是 2 或 4 时启用
-    if expected not in (2, 4):
-        return content
-    lines = content.split("\n")
-    out = []
-    for ln in lines:
-        if not ln or not ln[0].isspace():
-            out.append(ln)
-            continue
-        leading = ln[: len(ln) - len(ln.lstrip())]
-        rest = ln[len(leading):]
-        n = len(leading)
-        if n == 0:
-            out.append(ln)
-            continue
-        # 把 4→2 或 2→4 转换（按当前 expected 反推）
-        if expected == 2 and n % 4 == 0:
-            new_n = n // 2
-            out.append(" " * new_n + rest)
-        elif expected == 4 and n % 2 == 0 and n % 4 != 0:
-            new_n = n * 2
-            out.append(" " * new_n + rest)
-        else:
-            out.append(ln)
-    return "\n".join(out)
-
-
-def _convert_function_naming(content: str, target: str, language: str) -> str:
-    """转换函数命名风格（仅函数定义行；调用点不安全转换，跳过）。"""
-    if language == "cpp":
-        # 修改 C++ 函数定义：返回类型 + name(...)
-        def repl(m: "re.Match[str]") -> str:
-            prefix = m.group(1)
-            name = m.group(2)
-            rest = m.group(3)
-            new_name = _convert_name(name, target)
-            return "%s%s%s" % (prefix, new_name, rest)
-        # 形如：void my_func(...)
-        return re.sub(
-            r"(void|int|float|double|bool|auto|std::\w+)\s+(\w+)(\s*\()",
-            repl,
-            content,
-        )
-    if language == "python":
-        def repl(m: "re.Match[str]") -> str:
-            prefix = m.group(1)
-            name = m.group(2)
-            rest = m.group(3)
-            new_name = _convert_name(name, target)
-            return "%s%s%s" % (prefix, new_name, rest)
-        # 形如：def myFunc(   或  async def myFunc(
-        return re.sub(
-            r"((?:async\s+)?def\s+)(\w+)(\s*\()",
-            repl,
-            content,
-        )
-    if language in ("javascript", "ts"):
-        def repl(m: "re.Match[str]") -> str:
-            prefix = m.group(1)
-            name = m.group(2)
-            rest = m.group(3)
-            new_name = _convert_name(name, target)
-            return "%s%s%s" % (prefix, new_name, rest)
-        # function my_func(
-        return re.sub(
-            r"(function\s+)(\w+)(\s*\()",
-            repl,
-            content,
-        )
-    return content
-
-
-def _convert_name(name: str, target: str) -> str:
-    """转换单个标识符命名风格。"""
-    if target == "snake_case":
-        # camelCase → snake_case
-        s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
-        return s.lower()
-    if target == "camelCase":
-        # snake_case → camelCase
-        parts = name.split("_")
-        if len(parts) <= 1:
-            return name
-        return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
-    return name

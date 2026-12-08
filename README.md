@@ -1,10 +1,12 @@
-# 内网离线 AI Coding Agent
+# AI Coding Agent
 
-> 纯内网、多用户、类 Trae 的 AI Coding Agent 系统 —— 面向公司内网的团队级代码生成协作平台。
->
-- **版本**：v0.1（初版，功能闭环已走通）
-- **部署形态**：Docker Compose 一键部署，全链路内网运行，默认禁止一切外网访问
-- **硬件目标**：带先进 GPU 的台式机 / 工作站（笔记本仅用于开发对话，不要求本地运行）
+简体中文 · [English](README.en.md)
+
+面向个人和团队的代码生成与构建工作台。可以用内置演示模式体验项目生成，也可以连接云端 API 或自托管的内网模型。三种模式共用同一套生成、写盘、构建和修复流程。
+
+- **演示**使用内置模板，无需模型权重、API Key 或 GPU。
+- **个人联网**由管理员开启云端连接，支持 DeepSeek、阿里云百炼、火山方舟预设及允许列表内的 OpenAI 兼容服务。
+- **企业内网**默认关闭云端连接，可接入本机或内网推理服务。网络出口由部署环境限制。
 
 ---
 
@@ -23,7 +25,7 @@
 - [十一、工程循环、沙箱与危险命令](#十一工程循环沙箱与危险命令)
 - [十二、测试](#十二测试)
 - [十三、管理员文档](#十三管理员文档)
-- [十四、当前能力边界与路线图](#十四当前能力边界与路线图)
+- [十四、当前能力边界](#十四当前能力边界)
 - [十五、常见问题（FAQ）](#十五常见问题faq)
 - [十六、安全须知](#十六安全须知)
 
@@ -33,14 +35,14 @@
 
 ### 核心能力
 
-1. **多用户协作**：JWT 登录 + 三角色 RBAC（`admin` / `dev` / `readonly`），预留 LDAP/AD 域控对接；敏感操作全部写入 **SHA-256 哈希链防篡改审计日志**。
-2. **全栈项目生成**：输入自然语言需求，Agent 经 7 节点管线（规划→检索→架构→生成→写盘→构建→收尾）产出 **CMake + C++ / FastAPI(Python) / React(TypeScript)** 全栈项目。
-3. **强制工程循环（N≥5 轮）**：真实调用编译器构建 → 解析 gcc/clang/cmake/linker/MSVC 错误 → 规则自动修复（补 include、补 `std::`、补分号等）→ 重新编译，直到通过或耗尽轮次；规则修复之外再附 1 轮 LLM 兜底修复（共 2N+1 轮）。
-4. **四通道隔离知识库**：业务（business）/ 代码（code）/ 构建运维（buildops）/ 数据接口（dataapi）四库物理隔离，禁止跨库混检。
+1. **多用户协作**：JWT 登录 + 三角色 RBAC（`admin` / `dev` / `readonly`），预留 LDAP/AD 域控对接；模型调用及主要管理、工具操作写入 **SHA-256 哈希链审计日志**，可校验记录完整性。
+2. **全栈项目生成**：输入自然语言需求，Agent 经 8 节点管线（规划→检索→探索→架构→生成→写盘→构建→收尾）产出 **CMake + C++ / FastAPI(Python) / React(TypeScript)** 全栈项目。
+3. **强制工程循环（N≥5 轮）**：真实调用编译器构建 → 解析 gcc/clang/cmake/linker/MSVC 错误 → 规则自动修复（补 include、补 `std::`、补分号等）→ 重新编译，直到通过或耗尽轮次；规则修复之外再附 1 轮 LLM 兜底修复（构建失败后最多触发一次模型修复，再运行工程循环）。
+4. **四通道隔离知识库**：业务（business）/ 代码（code）/ 构建运维（buildops）/ 数据接口（dataapi）四个独立向量集合，禁止跨库混检。
 5. **代码风格保真**：从知识库 code 通道提取团队既有风格（缩进、命名、注释语言、行宽、花括号、分号、docstring），生成代码写盘前做一致性检查与最小化安全重写；无样本时回退语言社区默认（PEP8 / Google C++ Style 等）。
-6. **模型网关**：OpenAI 兼容接口统一封装 **vLLM / llama.cpp** 两种推理后端，支持主模型 + fallback 降级、SSE 流式输出、显存自适应推荐、并发限流。
+6. **模型网关**：支持内网和云端 OpenAI 兼容连接、已有的 vLLM / llama.cpp 推理代理及演示后端，提供 SSE 流式输出、显存配置推荐和并发限流。
 7. **沙箱工具集**：文件读写、目录列举、全局搜索（文件名 + 内容 grep）、shell、git diff、跑测试、lint 共 8 个工具，全部带 RBAC；危险命令三级分类（block 恒拒 / warn 二次确认 / safe 放行）。
-8. **纯内网离线**：出口守卫（EgressGuard）默认拒绝所有外网请求；仅管理员可临时开启"维护模式"导入模型与依赖包，导入强制 **sha256 校验**，全程审计。
+8. **模型连接与离线导入**：可选云端、内网和演示连接。维护开关控制资源下载接口，导入使用 SHA-256 校验。内网部署的网络隔离由部署环境负责。
 9. **首启向导**：8 步引导（GPU 检测 → 模型推荐 → 权重导入 → 知识库导入 → 建索引 → 创建管理员 → 员工开户 → 完成），状态持久化、失败可从任意步骤重试。
 10. **无 GPU 也能体验**：内置 `mock` 推理后端，零网络、零模型依赖即可启动全系统，用于功能演示与测试。
 
@@ -60,7 +62,7 @@
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│                         用户浏览器（内网）                         │
+│                         用户浏览器                         │
 │            React 18 + TypeScript + Vite + AntD 5                 │
 │   Login │ Chat(SSE 流式) │ Admin(用户/知识库/模型/维护/审计)      │
 └──────────────────────────────┬───────────────────────────────────┘
@@ -74,7 +76,7 @@
 │  │                                → writer → runner  ⇄ gen   │  │
 │  │ explorer: agentic symbols/grep/glob/read 迭代探索          │  │
 │  │   （符号图谱导航搜 + KB/工作区语料，最多 4 轮，降级安全） │  │
-│  │                                   ↓ 成功                    │  │
+│  │                                   ↓ 完成或停止修复           │  │
 │  │                                   finalizer               │  │
 │  │ （langgraph 不可用时自动降级为内置 FallbackGraph）          │  │
 │  └───────────────┬───────────────────────────┬───────────────┘  │
@@ -88,17 +90,11 @@
 │  SQLite(用户/会话) + 哈希链审计 JSONL        │ 真实编译执行       │
 └──────────────────────────────────┬───────────┘                  │
                                    │ OpenAI 兼容协议               │
-┌──────────────────────────────────▼───────────────────────────────┐
-│              inference（独立容器，可挂载 GPU）                    │
-│        vLLM / llama.cpp 反代 ｜ mock 零依赖降级                   │
-└──────────────────────────────────────────────────────────────────┘
-
-         ┌──────────── 出口守卫 EgressGuard（默认全禁）────────────┐
-         │ 仅 maintenance_mode=true 时放行 sha256 校验导入         │
-         └────────────────────────────────────────────────────────┘
+                   演示模板 / 云端模型 / 内网推理服务
+                 内网可经独立 inference 代理接入 vLLM 或 llama.cpp
 ```
 
-**四个容器**（见 `docker-compose.yml`）：
+**四项 Compose 服务**（见 [部署配置](docker-compose.yml)）：
 
 | 服务 | 端口（默认） | 作用 |
 |---|---|---|
@@ -189,7 +185,7 @@ local_agent/
 **前置条件**
 
 - Docker Engine 24+ 与 Docker Compose v2
-- 如需 GPU：安装 NVIDIA 驱动 + NVIDIA Container Toolkit
+- Compose 的 inference 服务声明了 NVIDIA GPU。演示或接入已有推理服务时，只启动 frontend 与 backend
 - 已通过离线方式获得镜像（见路径 B），或内网有镜像仓库
 
 ```bash
@@ -198,14 +194,15 @@ cp .env.example .env
 #    编辑 .env：至少修改 JWT_SECRET、INFERENCE_BACKEND、MODEL_NAME/MODEL_PATH、SANDBOX_MODE
 
 # 2. 启动全部服务
-make up            # 等价于 docker compose up -d
+docker compose up -d --build frontend backend
 
 # 3. 查看状态与日志
 docker compose ps
 make logs          # 实时全部日志
 
 # 4. 首次运行向导（GPU 检测/导模/建库/建管理员）
-make init
+docker compose exec backend python -m app.init_wizard --step create_admin
+docker compose exec backend cat /app/data/admin.initial-creds.txt
 
 # 5. 打开浏览器
 #    前端：http://<部署机IP>:3000
@@ -225,7 +222,7 @@ make clean         # 停止并删除数据卷（谨慎！知识库/用户/审计
 
 ```bash
 # ① 有网维护机：构建并导出 4 个镜像 tar
-bash deploy/offline-build.sh
+COMPOSE_PROJECT_NAME=intranet-coding-agent bash deploy/offline-build.sh
 #    产物：deploy/images/*.tar（frontend/backend/inference/sandbox）
 
 # ② 将整个项目目录（含 deploy/、docker-compose.yml、.env.example）拷入内网机
@@ -235,14 +232,14 @@ bash deploy/offline-load.sh
 
 # ④ 配置并启动
 cp .env.example .env      # 填写 GPU/模型/知识库路径
-make up
-make init
+COMPOSE_PROJECT_NAME=intranet-coding-agent docker compose up -d --no-build frontend backend
+docker compose exec backend python -m app.init_wizard
 
 # ⑤ 断网自检（确认无任何公网请求）
 bash deploy/airgap-verify.sh
 ```
 
-模型权重离线导入：管理员在维护窗口期临时开启出网模式后导入（也可直接将权重复制到 `MODEL_REPO_PATH`），详见 [管理员文档 01](docs/admin/01-temporary-egress-model-import.md)。
+离线启动前请准备镜像、权重与依赖。需要仓库自带的 GPU 推理服务时，再启动 inference 并核对模型配置。管理员在维护窗口期临时开启出网模式后导入（也可直接将权重复制到 `MODEL_REPO_PATH`），详见 [管理员文档 01](docs/admin/01-temporary-egress-model-import.md)。
 
 ### 路径 C：本机开发模式（调试用，无需 Docker）
 
@@ -253,7 +250,7 @@ cd backend
 python -m venv .venv
 # Windows: .venv\Scripts\activate    Linux: source .venv/bin/activate
 pip install -r requirements.txt
-copy ..\.env.example .env           # 在 backend/ 下放一份 .env（compose 用根目录的 .env）
+cp ../.env.example .env            # PowerShell 使用 Copy-Item ../.env.example .env
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 # 也可直接：make dev-backend
 ```
@@ -269,6 +266,26 @@ npm run dev          # http://localhost:3000，热重载；也可 make dev-front
 > 开发模式下保持 `INFERENCE_BACKEND=mock` 即可在没有 GPU、没有模型权重的情况下跑通完整业务流程。
 
 ---
+
+### 个人联网体验
+
+复制 `.env.example` 后，设 `ALLOW_CLOUD_INFERENCE=true`、`HOST_BIND_ADDRESS=127.0.0.1` 和一个随机的 `JWT_SECRET`。个人模式只需启动网页和后端。
+
+```bash
+docker compose up -d --build frontend backend
+docker compose exec backend python -m app.init_wizard --step create_admin
+docker compose exec backend cat /app/data/admin.initial-creds.txt
+```
+
+访问 `http://localhost:3000`，使用初始化账号登录，通过「配置模型」选择 DeepSeek、阿里云百炼或火山方舟。填写供应商给出的模型名或接入点 ID 和 API Key，测试成功后保存。自定义云服务需由部署者在 `CLOUD_MODEL_ALLOWED_HOSTS` 中允许其 HTTPS 域名。也可以先选演示模式，直接体验项目生成和构建。
+
+### 内网使用
+
+保持 `ALLOW_CLOUD_INFERENCE=false`。在同一个模型连接页面选择内网模型，填写已有的 OpenAI 兼容推理地址，如 `http://192.168.1.20:8000/v1`。内网域名由部署者通过 `INFERENCE_BASE_URL` 指定。既有 vLLM、llama.cpp 和 mock 环境配置仍会作为初始连接。部署级断网由客户网络或防火墙控制。页面和编辑器资源跟随前端产物部署。
+
+模型连接保存到后端数据目录的 `model-connection.json`，优先于启动时的环境默认值。该文件可能包含服务端凭据，应控制目录和备份的访问权限。网页只显示密钥是否配置。切换连接后，已开始的任务继续使用原连接，新任务使用新连接。
+
+开启模型连接的部署仍沿用原执行器。`process` 模式用于可信本机调试，共享部署需给生成代码提供独立执行权限。配置页「测试连接」会实际调用所选模型。服务自动就绪检查在新连接模式中只验证配置，账号和模型可用性通过手动测试确认。
 
 ## 六、首次运行向导
 
@@ -318,7 +335,7 @@ cd backend && python -m app.init_wizard --reset             # 重置向导状态
 - 界面：**Admin 页 → 知识库**，选择通道后上传文档。
 - API：`POST /api/knowledge/ingest`，body 中指定 `channel`（`business` / `code` / `buildops` / `dataapi`），开启 `auto_classify` 时系统自动判别文档归属通道。
 - **建议**：把团队既有代码放入 **code 通道**——系统会建立符号图谱并提取风格画像，后续生成代码自动贴合团队风格。
-- 四库物理隔离，任何跨通道检索请求都会被拒绝（返回"禁止跨库混检"错误）。
+- 四个独立向量集合，任何跨通道检索请求都会被拒绝（返回"禁止跨库混检"错误）。
 
 ### 7.3 用户管理（管理员）
 
@@ -330,7 +347,7 @@ cd backend && python -m app.init_wizard --reset             # 重置向导状态
 
 1. `POST /api/admin/maintenance` 临时开启维护模式（出网守卫放行）。
 2. `POST /api/admin/import-model` 提交资源 URL + **期望 sha256**，系统流式下载、边下边算哈希，校验失败自动删除并写审计，成功则入内网模型库/包仓库。
-3. 导入完成后立即关闭维护模式，恢复全禁外网。
+3. 导入完成后立即关闭维护模式，关闭下载入口。
 4. 全程操作可在 `GET /api/admin/audit` 审计页追溯。
 
 ### 7.5 审计与合规
@@ -360,14 +377,18 @@ python backend/scripts/verify_audit_chain.py
 | 网关 | GET | `/api/gateway/models` `/health` `/recommend` | 登录用户 | 模型列表 / 网关健康 / 显存推荐 |
 | 网关 | POST | `/api/gateway/chat` | 登录用户 | OpenAI 兼容对话（支持 SSE） |
 | 知识库 | GET | `/api/knowledge/channels` `/stats` | 登录用户 | 通道列表 / 统计 |
-| 知识库 | POST | `/api/knowledge/ingest` `/search` `/route-search` `/symbol-search` | dev+ | 入库 / 单通道检索 / 路由检索 / 符号检索 |
+| 知识库 | POST | `/api/knowledge/ingest` | admin/dev | 入库 |
+| 知识库 | POST | `/api/knowledge/search` `/route-search` `/symbol-search` | 登录用户 | 单通道检索 / 路由检索 / 符号检索 |
 | Agent | POST | `/api/agent/generate` | admin/dev | 生成全栈项目（`stream:true` 走 SSE） |
-| Agent | GET | `/api/agent/projects/{id}/files` `/file` | 登录用户 | 浏览生成结果 |
+| Agent | GET | `/api/agent/projects/{id}/files` `/file` | admin/dev | 管理员浏览所有项目，开发者浏览自己的项目 |
 | 工具 | POST | `/api/tools/file/read` `/file/write` `/file/list` `/search` `/shell` `/git-diff` `/test` `/lint` | dev+（readonly 403） | 沙箱 8 工具 |
+| 管理 | GET/PUT | `/api/admin/model-connection` | admin | 查看或保存模型连接 |
+| 管理 | POST | `/api/admin/model-connection/test` | admin | 实际调用模型验证连接 |
 | 管理 | GET/POST | `/api/admin/maintenance` | admin | 出网维护模式开关 |
 | 管理 | POST | `/api/admin/import-model` | admin | sha256 校验导入模型/包 |
 | 管理 | GET | `/api/admin/stats` `/audit` `/users` | admin | 统计 / 审计查询 / 用户列表 |
-| 向导 | GET/POST | `/api/wizard/state` `/run` | 首启匿名 | 向导状态/执行 |
+| 向导 | GET | `/api/wizard/state` | 匿名 | 公开进度，管理员可查看详情 |
+| 向导 | POST | `/api/wizard/run` | 首启匿名，初始化后仅管理员 | 执行初始化步骤 |
 | 向导 | POST | `/api/wizard/reset` | admin | 重置向导 |
 
 ---
@@ -376,11 +397,12 @@ python backend/scripts/verify_audit_chain.py
 
 | 能力 | admin | dev | readonly | 匿名（仅首启） |
 |---|---|---|---|---|
-| 登录 / 查看项目 | ✅ | ✅ | ✅ | ❌ |
+| 登录 | ✅ | ✅ | ✅ | ❌ |
 | 对话生成项目（`/api/agent/generate`） | ✅ | ✅ | ❌ | ❌ |
 | 文件读写、shell、测试、lint 等工具 | ✅ | ✅ | ❌（403） | ❌ |
 | 知识库入库 | ✅ | ✅ | ❌ | ❌ |
-| 知识库检索 / 浏览文件 | ✅ | ✅ | ✅ | ❌ |
+| 知识库检索 | ✅ | ✅ | ✅ | ❌ |
+| 浏览项目文件 | ✅ | ✅（自己的项目） | ❌ | ❌ |
 | 用户管理 / 维护模式 / 导入模型 / 查审计 | ✅ | ❌ | ❌ | ❌ |
 | 向导查询/执行（系统未初始化时） | ✅ | ✅ | ✅ | ✅ |
 | 向导重置 | ✅ | ❌ | ❌ | ❌ |
@@ -396,16 +418,17 @@ python backend/scripts/verify_audit_chain.py
 | 分组 | 关键变量 | 说明 |
 |---|---|---|
 | 端口 | `FRONTEND_PORT` / `BACKEND_PORT` / `INFERENCE_PORT` | 默认 3000 / 8000 / 8001 |
-| 推理 | `INFERENCE_BACKEND` | `vllm` / `llama_cpp` / `mock`（无 GPU 演示用 mock） |
+| 推理 | `INFERENCE_BACKEND` / `INFERENCE_BASE_URL` | 选 vLLM、llama.cpp 或 mock。可选地址覆盖默认推理代理地址，Compose 默认使用 `http://inference:8001` |
+| 云端 | `ALLOW_CLOUD_INFERENCE` / `CLOUD_MODEL_ALLOWED_HOSTS` | 默认关闭；自定义供应商需允许其 HTTPS 域名 |
 | 推理 | `MODEL_NAME` `MODEL_PATH` `QUANTIZATION` | 模型标识、权重路径、量化档位（awq/gptq/fp8/q4/q5/q8） |
 | 推理 | `TENSOR_PARALLEL_SIZE` `MAX_MODEL_LEN` `GPU_MEMORY_UTILIZATION` | 多卡并行 / 上下文长度 / 显存利用率上限 |
-| 显存策略 | `SINGLE_CARD_STRATEGY` `MULTI_CARD_STRATEGY` `MAX_CONCURRENT_REQUESTS` | 单卡推荐 32B_Q4，多卡推荐 70B_Q4；并发数 0=按显存自动 |
+| 显存策略 | `SINGLE_CARD_STRATEGY` `MULTI_CARD_STRATEGY` `MAX_CONCURRENT_REQUESTS` | 单卡推荐 32B_Q4，多卡推荐 70B_Q4；并发数 0 表示不限流 |
 | 知识库 | `KB_*_PATH` `CHROMA_PERSIST_PATH` `SYMBOL_GRAPH_PATH` | 四库独立路径 / 向量持久化 / 符号图谱 |
 | Embedding | `EMBEDDING_MODEL_PATH` `EMBEDDING_DIM` | 本地 embedding 模型（如 bge-large-zh，1024 维） |
 | 沙箱 | `SANDBOX_MODE` | `process`（轻量）/ `docker`（强隔离，推荐生产）/ `rootless` |
 | 工程循环 | `MAX_FIX_ROUNDS` | 规则修复轮数，默认 5（硬性要求 N≥5） |
 | 鉴权 | `JWT_SECRET` `JWT_EXPIRE_MINUTES` `AUTH_MODE` | **生产必须改密钥**；认证模式 local/ldap/ad |
-| 出网 | `MAINTENANCE_MODE` `MODEL_REPO_PATH` `PACKAGE_REPO_PATH` | 默认 false（全禁外网） |
+| 出网 | `MAINTENANCE_MODE` `MODEL_REPO_PATH` `PACKAGE_REPO_PATH` | 默认 false，禁用维护下载入口 |
 | 审计 | `AUDIT_LOG_PATH` `AUDIT_HASH_SEED` | 审计目录与哈希链种子 |
 
 > `.env` 已在 `.gitignore` 中，**严禁提交真实密钥与内网地址到仓库**。
@@ -424,7 +447,7 @@ Python: 三段编译 → py_compile 语法检查 → 顶层模块导入冒烟（
         C/C++: 缺 #include / 缺 std:: / 缺分号 / 缺 <cstring> / CMake 可见性
         Python: 漏冒号(SyntaxError) / TabError 转 4 空格 / ModuleNotFoundError 写 requirements.txt
      → 重新编译，最多 N=5 轮
-     → 仍失败则回 generator 做 1 轮 LLM 兜底修复，再跑 N 轮（合计最多 2N+1 轮）
+     → 仍失败则回 generator 做 1 轮 LLM 兜底修复，再运行一次工程循环
 ```
 
 附带 `CCPlusRuleScanner` 静态规则扫描（无 clang-tidy 时启用）：CMake 目标缺 `PUBLIC/PRIVATE` 可见性、裸 `new`（建议 `std::make_unique/shared` 的 RAII 写法）、常见未定义行为模式。
@@ -441,14 +464,16 @@ Python: 三段编译 → py_compile 语法检查 → 顶层模块导入冒烟（
 
 - `process`：本机子进程执行（开发/轻量场景）。
 - `docker`：每次在独立沙箱容器中执行，`no-new-privileges` 降权（**生产推荐**）。
-- `rootless`：无根容器模式。
+- `rootless`：使用受限环境变量的宿主机子进程。
+
+Compose 中的 sandbox 服务与后端按命令调用 Docker 的执行方式各自配置。启用 `docker` 模式前要确认后端可以运行 Docker CLI，且守护进程可以访问项目挂载路径和配置的沙箱镜像。
 
 ### 危险命令三级分类
 
 | 级别 | 示例 | 处置 |
 |---|---|---|
 | **block**（不可逆） | `rm -rf /`、`mkfs`、`git push --force`、`DROP DATABASE` | 恒拒绝，即使带二次确认参数 |
-| **warn**（高风险） | `rm -rf /tmp/xxx`、`git push`、`git commit --amend`、`DELETE FROM` | 阻断并要求显式 `confirmed=true` 才放行 |
+| **warn**（高风险） | `rm -rf /tmp/xxx`、`git push`、`git commit --amend`、`DELETE FROM` | 阻断并要求显式 `confirm=true` 才放行 |
 | **safe** | `ls`、`cmake --build`、`make`、`grep`、`cat` 等 | 直接放行 |
 
 路径穿越（如 `../../etc/passwd`）同样会被拦截。
@@ -475,8 +500,9 @@ python -m pytest tests/ -v
 | `test_audit.py` | 哈希链生成与校验 |
 | `test_init_wizard.py` | 向导步骤状态与重试 |
 | `test_admin_maintenance.py` | 维护模式查询 |
+| `test_model_config.py` | 模型配置、内网与云端连接、Gateway HTTP / SSE 兼容性 |
 
-> v0.1 状态：上述测试在开发机全部通过（验收 6/6，冒烟无回归）。**Docker 镜像在带 GPU 部署机上的实际构建/运行验证留待部署现场执行**（构建脚本已就绪）。
+> 最近一次本机回归通过 109 项后端测试、前端类型检查与生产构建，以及 Compose 配置检查。用模拟 HTTP 响应验证了云端和内网模型接入同一生成管线。真实供应商账号、GPU 部署、物理断网和生产容器沙箱仍需现场联调。
 
 ---
 
@@ -492,7 +518,7 @@ python -m pytest tests/ -v
 
 ---
 
-## 十四、当前能力边界与路线图
+## 十四、当前能力边界
 
 ### v0.1 已实现并验证
 
@@ -503,16 +529,16 @@ python -m pytest tests/ -v
   - Python 三段编译：py_compile → 顶层模块导入冒烟 → pytest；自动修复：补冒号 / TabError / 缺依赖写 requirements.txt
   - **运行时验证**：生成阶段同步产出测试文件，pytest 断言失败进修复循环
   - **修复经验记忆**：错误签名→修复成败 持久化，已知无效的规则修复自动跳过
-  - **增量修复**：修复轮最小化提示、只改受影响文件、幻觉新文件过滤、解析失败视为无变更
+  - **增量修复**：修复轮最小化提示、将模型返回的文件内容合并到工作区状态，过滤计划外路径，解析失败保留上一轮内容
 - 四通道隔离知识库（符号图谱优先 + 向量兜底）、7 语言风格画像与自动重写
 - RBAC + JWT、哈希链审计、出网守卫 + sha256 导入、8 步首启向导
 - mock 推理后端下 3 人并发验收通过
 
-### 已知边界 / 后续完善（v0.2+ 候选）
+### 待验证与尚未实现
 
 - **部署机验证**：Docker 镜像 build、GPU 直通、vLLM 实际加载大模型权重需在带先进显卡的台式机上现场验证。
 - **更多语言的工程循环**：为 Rust(cargo)、Go(go test/build)、Java(maven/gradle) 补齐错误解析与自动修复规则；C++ 运行时验证（ctest）。
-- **探索器增强**：探索轮次与工具覆盖率可视化；统一 diff 式补丁修复（当前为"只改受影响文件"粒度）。
+- **探索器增强**：当前模型修复按文件返回内容。`git diff` 工具供查看差异，修复流程尚未接收或应用 unified diff 补丁。
 - **LDAP/AD 真实域控联调**、>10 人规模压力测试。
 - 沙箱 docker 模式与生成管线在生产配置（SANDBOX_MODE=docker）下的端到端联调。
 
@@ -521,7 +547,7 @@ python -m pytest tests/ -v
 ## 十五、常见问题（FAQ）
 
 **Q：没有 GPU / 暂时没有大模型，能先跑起来看看吗？**
-A：可以。`.env` 保持 `INFERENCE_BACKEND=mock`，`make up` 即可启动全部界面与业务流程（生成内容为模板化占位，不具备真实智能），适合验收流程与培训。
+A：可以。`.env` 保持 `INFERENCE_BACKEND=mock`，可只启动 frontend 与 backend（生成内容为模板化占位，不具备真实智能），适合验收流程与培训。
 
 **Q：启动后前端打不开 / 登录报网络错误？**
 A：① `docker compose ps` 确认 backend 健康；② 确认访问的是前端 3000 端口（nginx 代理 `/api/`），不是直连 8000；③ 浏览器跨域直连场景用 `VITE_API_BASE` 指到后端。
@@ -530,7 +556,7 @@ A：① `docker compose ps` 确认 backend 健康；② 确认访问的是前端
 A：这是设计行为。每次检索必须且只能指定一个通道（business/code/buildops/dataapi），请检查请求中的 channel 参数。
 
 **Q：导入模型时报"维护模式未开启"？**
-A：出网守卫默认拦截一切外网。先由 admin 调 `POST /api/admin/maintenance` 开启维护模式，导入完成后记得关闭。
+A：维护下载入口默认关闭。先由 admin 调 `POST /api/admin/maintenance` 开启维护模式，导入完成后记得关闭。
 
 **Q：工程循环一直修复不过怎么办？**
 A：查看 SSE 推送的编译日志与 AutoFixer 动作；超过 `MAX_FIX_ROUNDS`(默认 5) 后系统会做 1 轮 LLM 修复再试；仍失败时 finalizer 会给出完整错误报告，可据此手动调整需求或在 Chat 中追加约束重新生成。
@@ -547,12 +573,12 @@ A：两者均设计为可选依赖：langgraph 缺失自动降级为内置 Fallb
 
 1. **生产部署务必修改** `.env` 中的 `JWT_SECRET` 与 `AUDIT_HASH_SEED`。
 2. `.env`、`data/`（含 app.db、审计日志、工作区代码、模型库）均已被 `.gitignore` 忽略，请勿强行提交。
-3. 系统默认 **MAINTENANCE_MODE=false**，任何运行期外网请求都会被出口守卫拦截；仅在导入模型/依赖的维护窗口临时开启，用后即关。
+3. 系统默认关闭云端模型和维护下载。断网部署请通过宿主机、防火墙或容器网络策略限制出口。启用云端模式后，模型请求会向配置的供应商发送提示及任务上下文。
 4. 生产环境沙箱建议使用 `SANDBOX_MODE=docker`，不要把用户生成代码直接以宿主机进程模式运行。
-5. 初始管理员密码仅在首启向导中生成一次（容器场景查看 `data/admin.initial-creds.txt`），首次登录后请立即修改。
+5. 初始管理员凭据文件 `data/admin.initial-creds.txt` 含明文密码。请限制访问，并在凭据妥善保存后移除该文件。
 
 ---
 
 ## 许可证 / 免责声明
 
-本项目为公司内网专用系统初版（v0.1），请在内部环境使用。模型权重、嵌入模型与 npm/pip 依赖的使用须遵守其各自上游许可证。
+仓库当前未附单独的 LICENSE 文件。模型权重、嵌入模型以及 npm / pip 依赖各自适用上游许可证。

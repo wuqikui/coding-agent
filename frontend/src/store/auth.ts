@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import api from '../api/client'
+import { useChatStore } from './chat'
 
 interface User {
   id: number
@@ -24,6 +25,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({ token: res.access_token, user: { id: res.user_id, username: res.username, role: res.role } })
   },
   logout: () => {
+    useChatStore.getState().clear()
     localStorage.removeItem('token')
     set({ user: null, token: null })
   },

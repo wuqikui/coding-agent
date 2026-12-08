@@ -1,17 +1,8 @@
 """哈希链校验器 - 独立验证审计日志完整性。"""
 import json
-import hashlib
 from pathlib import Path
-from typing import Callable
 
-
-def _compute_hash(entry: dict, hash_prev: str) -> str:
-    """与 AuditLogger._compute_hash 相同的哈希算法。"""
-    content = {k: v for k, v in entry.items() if k not in ("hash_prev", "hash_curr")}
-    content_str = json.dumps(content, sort_keys=True, ensure_ascii=False)
-    content_hash = hashlib.sha256(content_str.encode("utf-8")).hexdigest()
-    combined = hash_prev + content_hash
-    return hashlib.sha256(combined.encode("utf-8")).hexdigest()
+from app.audit.chain import compute_entry_hash
 
 
 class AuditVerifier:
@@ -56,7 +47,7 @@ class AuditVerifier:
                     )
 
                 # 重算 hash_curr 验证
-                computed = _compute_hash(entry, prev_hash)
+                computed = compute_entry_hash(entry, prev_hash)
                 stored_curr = entry.get("hash_curr", "")
                 if computed != stored_curr:
                     errors.append(

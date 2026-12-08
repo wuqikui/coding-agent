@@ -166,13 +166,13 @@ def build_corpus(
 
     # 2. 工作区既有文件（增量生成/修复场景）
     if workspace_root is not None:
-        root: Any = workspace_root
+        root = workspace_root.resolve()
         try:
             if root.exists():
                 for p in sorted(root.rglob("*")):
                     if len(corpus) >= _MAX_FILES or total_bytes >= _MAX_TOTAL_BYTES:
                         break
-                    if not p.is_file():
+                    if not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(root):
                         continue
                     rel = p.relative_to(root).as_posix()
                     parts = rel.split("/")

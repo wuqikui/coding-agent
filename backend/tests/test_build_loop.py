@@ -300,6 +300,30 @@ def test_build_loop_cmake_tooling_missing_on_dev_machine():
         print("[PASS] CMake 工程循环: status=%s, 已检测项目类型" % result.status)
 
 
+def test_build_loop_reports_partial_verification(tmp_path):
+    import asyncio
+
+    from app.sandbox.runner import SandboxRunner
+
+    (tmp_path / "main.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "package.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "native").mkdir()
+    (tmp_path / "native" / "CMakeLists.txt").write_text("", encoding="utf-8")
+
+    loop = BuildLoop(sandbox=SandboxRunner(mode="process"))
+    result = asyncio.run(loop.run(tmp_path, [
+        "main.py", "requirements.txt", "frontend/package.json", "native/CMakeLists.txt",
+    ]))
+    assert result.status == "partial"
+    assert result.components == [
+        {"type": "cmake", "path": "native", "status": "not_verified"},
+        {"type": "node", "path": "frontend", "status": "not_verified"},
+        {"type": "python", "path": ".", "status": "passed"},
+    ]
+
+
 def test_build_loop_unknown_project():
     """无法识别项目类型 → no_project（不视为失败）。"""
     with tempfile.TemporaryDirectory() as td:

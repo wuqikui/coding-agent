@@ -10,44 +10,60 @@ interface FileEntry {
   name: string
   path: string
   is_dir: boolean
-  children?: FileEntry[]
 }
 
 function toTreeNodes(entries: FileEntry[]): DataNode[] {
-  return entries.map((e) => ({
-    key: e.path,
-    title: e.name,
-    isLeaf: !e.is_dir,
-    icon: e.is_dir ? <FolderOutlined /> : <FileOutlined />,
-    children: e.children ? toTreeNodes(e.children) : undefined,
-  }))
+  const nodes = new Map<string, DataNode>()
+  for (const entry of entries) {
+    nodes.set(entry.path, {
+      key: entry.path,
+      title: entry.name,
+      isLeaf: !entry.is_dir,
+      selectable: !entry.is_dir,
+      icon: entry.is_dir ? <FolderOutlined /> : <FileOutlined />,
+      children: entry.is_dir ? [] : undefined,
+    })
+  }
+  const roots: DataNode[] = []
+  for (const [path, node] of nodes) {
+    const parent = nodes.get(path.slice(0, Math.max(0, path.lastIndexOf('/'))))
+    if (parent?.children) parent.children.push(node)
+    else roots.push(node)
+  }
+  return roots
 }
 
 interface Props {
   projectId: string | null
+  revision: number
   onSelectFile: (path: string) => void
 }
 
-export default function FileTree({ projectId, onSelectFile }: Props) {
+export default function FileTree({ projectId, revision, onSelectFile }: Props) {
   const [tree, setTree] = useState<DataNode[]>([])
   const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
   const { token: themeToken } = theme.useToken()
 
   useEffect(() => {
-    if (!projectId) {
-      setTree([])
-      return
-    }
+    if (!projectId) return
+    const request = new AbortController()
     setLoading(true)
+    setError('')
     api
-      .get(`/agent/projects/${projectId}/files`)
+      .get(`/agent/projects/${projectId}/files`, { signal: request.signal })
       .then((res: any) => {
         const entries: FileEntry[] = res?.entries || res || []
-        setTree(toTreeNodes(entries))
+        if (!request.signal.aborted) setTree(toTreeNodes(entries))
       })
-      .catch(() => setTree([]))
-      .finally(() => setLoading(false))
-  }, [projectId])
+      .catch(() => {
+        if (!request.signal.aborted) setError('读取项目文件失败')
+      })
+      .finally(() => {
+        if (!request.signal.aborted) setLoading(false)
+      })
+    return () => request.abort()
+  }, [projectId, revision])
 
   if (!projectId) {
     return (
@@ -56,6 +72,8 @@ export default function FileTree({ projectId, onSelectFile }: Props) {
       </div>
     )
   }
+
+  if (error) return <Empty description={error} />
 
   if (loading) {
     return (

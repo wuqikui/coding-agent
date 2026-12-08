@@ -330,6 +330,24 @@ def test_ac6_knowledge_channel_isolation():
 # ============================================================================
 
 
+def test_repeated_knowledge_ingest_skips_exact_duplicates():
+    token = _seed_and_login("repeat_ingest", "dev")
+    payload = {
+        "channel": "code",
+        "documents": [
+            {"filename": "repeat_ingest.py", "content": "def repeat_ingest_marker():\n    return True\n"}
+        ],
+    }
+    headers = {"Authorization": f"Bearer {token}"}
+    first = client.post("/api/knowledge/ingest", headers=headers, json=payload)
+    assert first.status_code == 200 and first.json()["ingested"] == 1
+    repeat = client.post("/api/knowledge/ingest", headers=headers, json=payload)
+    assert repeat.status_code == 200
+    assert repeat.json()["ingested"] == 0 and repeat.json()["duplicates"] == 1
+    symbols = client.post("/api/knowledge/symbol-search", headers=headers, json={"name": "repeat_ingest_marker"})
+    assert symbols.json()["count"] == 1
+
+
 def test_ac10_audit_hash_chain():
     """AC-10: 审计日志哈希链完整性校验。
 

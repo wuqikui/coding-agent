@@ -1,4 +1,4 @@
-"""Finalizer 节点 - 汇总，状态置 done，返回最终消息。"""
+"""汇总已完成的步骤与验证结果。"""
 from __future__ import annotations
 
 import logging
@@ -16,15 +16,23 @@ async def finalizer_node(state: AgentState) -> Dict[str, Any]:
     project_id = state.get("project_id", "")
     status = state.get("status", "")
 
-    final_status = "done" if status in ("built_skeleton", "done") else (status or "done")
+    final_status = status or "unknown"
+    if final_status == "done":
+        headline = "✅ 项目文件已生成，构建检查通过。"
+    elif final_status == "partial":
+        headline = "⚠ 项目文件已生成，部分组件通过构建检查。"
+    elif final_status in ("failed", "write_failed"):
+        headline = "❌ 项目生成结束，文件写入或构建失败。"
+    else:
+        headline = "⚠ 项目文件已生成，构建尚未验证。"
 
     summary = (
-        "✅ 项目生成完成！\n"
+        "%s\n"
         "项目 ID：%s\n"
         "生成文件：%d 个\n"
-        "项目类型：%s\n"
-        "一键运行：bash run.sh"
+        "项目类型：%s"
     ) % (
+        headline,
         project_id or "(未创建)",
         len(generated),
         run_result.get("project_type", "unknown"),

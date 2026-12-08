@@ -1,4 +1,5 @@
 """鉴权 API 路由：登录、当前用户、用户管理。"""
+import asyncio
 from typing import Optional
 
 from fastapi import APIRouter, Depends
@@ -62,7 +63,7 @@ async def login(body: LoginRequest, session: AsyncSession = Depends(get_session)
         from app.auth.ldap import LDAPNotConfiguredError, authenticate_ldap
 
         try:
-            ok = authenticate_ldap(body.username, body.password)
+            ok = await asyncio.to_thread(authenticate_ldap, body.username, body.password)
         except LDAPNotConfiguredError as e:
             audit.log(
                 user_id=body.username,

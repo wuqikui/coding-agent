@@ -1,8 +1,4 @@
-"""Task 5 冒烟测试 - 验证 /api/admin/maintenance GET 返回 200。
-
-注意：main.py 暂未 include admin 路由（约束要求不修改 main.py），
-本测试在导入时手动挂载 admin_router 到 app 上，仅用于冒烟验证。
-"""
+"""通过应用入口验证 /api/admin/maintenance。"""
 from __future__ import annotations
 
 import asyncio
@@ -14,15 +10,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app.api.admin import router as admin_router
 from app.auth.local import hash_password
 from app.auth.models import User
 from app.main import app
 from app.models.db import async_session, init_db
-
-# 临时挂载 admin 路由（main.py 未 include，仅测试用）
-if "/api/admin" not in {r.path for r in app.routes}:
-    app.include_router(admin_router)
 
 ADMIN_USER = "admin_smoke_test"
 ADMIN_PASS = "smoke-test-pass-123"

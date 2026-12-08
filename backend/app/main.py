@@ -1,5 +1,4 @@
 """FastAPI 应用入口。"""
-import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware

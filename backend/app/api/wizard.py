@@ -4,8 +4,6 @@
 - GET  /state        查询当前向导状态（公开，首次运行时管理员账号尚未创建）
 - POST /run          执行步骤（全跑或单步；首次运行无管理员时允许）
 - POST /reset        重置向导（需 admin，避免误操作）
-
-接入：main.py 末尾加 `app.include_router(wizard_router)`。
 """
 from __future__ import annotations
 
@@ -14,10 +12,14 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.models import User
+from app.auth.models import ROLE_ADMIN, User
+from app.core.exceptions import AppError, AuthError, ForbiddenError
 from app.deps import get_current_user_optional, require_role
 from app.init_wizard import STEP_ORDER, get_wizard
+from app.models.db import get_session
 
 logger = logging.getLogger("api.wizard")
 
@@ -34,25 +36,34 @@ class RunRequest(BaseModel):
 
 
 @router.get("/state")
-async def state():
-    """查询向导状态（公开）。"""
+async def state(user: Optional[User] = Depends(get_current_user_optional)):
+    """向未认证用户只公开进度，管理员可查看详细记录。"""
     wizard = get_wizard()
     s = wizard.get_state()
+    if user is None or user.role != ROLE_ADMIN:
+        s = {key: s[key] for key in ("current_step", "completed_steps", "progress", "ready")}
     s["steps"] = STEP_ORDER
     return s
 
 
 @router.post("/run")
-async def run(body: RunRequest, user: Optional[User] = Depends(get_current_user_optional)):
-    """执行步骤。
-
-    首次运行（系统无管理员）：允许匿名跑（首次必须创建管理员）。
-    已有管理员：要求 admin/dev 角色。
-    """
-    # 若已有管理员账号，则必须有 admin/dev 角色
-    if user is not None and user.role not in ("admin", "dev"):
-        from app.core.exceptions import ForbiddenError
-        raise ForbiddenError("非 admin/dev 角色不能执行向导")
+async def run(
+    body: RunRequest,
+    user: Optional[User] = Depends(get_current_user_optional),
+    session: AsyncSession = Depends(get_session),
+):
+    """首次运行允许初始化，已有管理员后仅管理员可执行。"""
+    if user is None:
+        admin_exists = await session.scalar(select(User.id).where(User.role == ROLE_ADMIN).limit(1))
+        if admin_exists is not None:
+            raise AuthError("初始化后需管理员登录")
+    elif user.role != ROLE_ADMIN:
+        raise ForbiddenError("仅管理员可执行向导")
+    if body.step and body.resume_from:
+        raise AppError("step 和 resume_from 只能提供一个")
+    selected_step = body.step or body.resume_from
+    if selected_step and selected_step not in STEP_ORDER:
+        raise AppError("未知的向导步骤")
     wizard = get_wizard()
     if body.resume_from:
         result = await wizard.resume_from(body.resume_from)
@@ -81,14 +92,3 @@ async def reset():
     wizard = get_wizard()
     wizard.reset()
     return {"ok": True, "state": wizard.get_state()}
-
-
-# ============================================================================
-# 接入说明（不修改 main.py）：
-# 在 backend/app/main.py 的 create_app() 中加入：
-#
-#     from app.api.wizard import router as wizard_router
-#     ...
-#     app.include_router(wizard_router)
-#
-# ============================================================================

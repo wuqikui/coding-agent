@@ -1,7 +1,16 @@
 """全局依赖注入 - 供所有路由使用。"""
 from functools import lru_cache
-from app.config import get_settings
+from typing import Optional
+
+from fastapi import Depends, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
 from app.audit.logger import AuditLogger
+from app.auth.jwt import verify_token
+from app.auth.models import User
+from app.config import get_settings
+from app.core.exceptions import AuthError, ForbiddenError
+from app.models.db import async_session
 
 
 @lru_cache
@@ -9,18 +18,6 @@ def get_audit_logger() -> AuditLogger:
     """审计日志单例（保证哈希链连续）。"""
     settings = get_settings()
     return AuditLogger(settings.AUDIT_LOG_PATH, settings.AUDIT_HASH_SEED)
-
-
-# ---- 鉴权依赖（Task 3 追加，不改动以上内容）----
-from typing import Optional  # noqa: E402
-
-from fastapi import Depends, Request  # noqa: E402
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer  # noqa: E402
-
-from app.auth.jwt import verify_token  # noqa: E402
-from app.auth.models import User  # noqa: E402
-from app.core.exceptions import AuthError, ForbiddenError  # noqa: E402
-from app.models.db import async_session  # noqa: E402
 
 
 # 向 OpenAPI 声明 Bearer 安全方案：Swagger UI 才会渲染右上角 Authorize 按钮。
@@ -76,22 +73,7 @@ async def get_current_user_optional(
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ) -> Optional[User]:
     """可选鉴权：有合法令牌返回 User，否则 None（登录页等公开接口可用）。"""
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer ") and credentials is not None:
-        auth_header = "Bearer %s" % credentials.credentials
-    if not auth_header.startswith("Bearer "):
-        return None
-    token = auth_header[len("Bearer "):].strip()
-    payload = verify_token(token)
-    if payload is None:
-        return None
-    user_id = payload.get("sub")
     try:
-        pk = int(user_id)
-    except (TypeError, ValueError):
+        return await get_current_user(request, credentials)
+    except AuthError:
         return None
-    async with async_session() as session:
-        user = await session.get(User, pk)
-        if user is None or not user.is_active:
-            return None
-        return user

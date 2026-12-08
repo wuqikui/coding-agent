@@ -38,13 +38,11 @@ async def plan_node(state: AgentState) -> Dict[str, Any]:
     parsed = _common.parse_json_safely(raw)
     if isinstance(parsed, dict):
         intent = str(parsed.get("intent") or "").strip()
-        plan = list(parsed.get("plan") or [])
+        plan_items = parsed.get("plan")
         project_name = str(parsed.get("project_name") or "").strip()
         primary_language = str(parsed.get("primary_language") or "").strip()
-        if isinstance(plan, list):
-            plan = [str(x) for x in plan]
-        else:
-            plan = []
+        if isinstance(plan_items, list):
+            plan = [x for x in plan_items if isinstance(x, str) and x.strip()]
 
     # 启发式兜底
     if not primary_language:

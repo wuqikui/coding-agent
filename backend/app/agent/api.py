@@ -6,8 +6,6 @@
 - GET  /api/agent/projects/{id}/file    读取项目文件内容
 
 鉴权：admin / dev 角色可调用生成接口（readonly 禁用）。
-
-注意：本文件不修改 main.py。接入方式见文末注释。
 """
 from __future__ import annotations
 
@@ -24,6 +22,8 @@ from app.agent.workspace import get_workspace
 from app.auth.models import User
 from app.core.exceptions import AppError, NotFoundError
 from app.deps import require_role
+from app.gateway.connection import Mode
+from app.gateway.router import get_gateway_router, use_gateway
 
 logger = logging.getLogger("agent.api")
 
@@ -43,6 +43,7 @@ class GenerateRequest(BaseModel):
     stream: bool = False
     project_id: Optional[str] = None
     model: Optional[str] = None  # 透传，兼容前端 streamChat opts
+    connection_mode: Optional[Mode] = None
 
 
 # ---- 工具 ----
@@ -62,6 +63,7 @@ def _extract_query(messages: List[AgentMessage]) -> str:
 def _ensure_project_id(req: GenerateRequest, user: User, query: str) -> str:
     """获取或创建 project_id。"""
     if req.project_id:
+        get_workspace().require_project(req.project_id, str(user.id), user.role)
         return req.project_id
     ws = get_workspace()
     name = query[:40].replace("\n", " ").strip() or "generated_project"
@@ -90,38 +92,50 @@ async def generate(
     if not query:
         raise AppError("未能在 messages 中找到用户需求", status_code=400)
 
+    gateway = get_gateway_router()
+    gateway.require_configured()
+    if req.connection_mode and req.connection_mode != gateway.connection_status()["mode"]:
+        raise AppError("模型连接已切换，请确认新的数据去向后再发送", status_code=409)
     project_id = _ensure_project_id(req, user, query)
     user_id = str(user.id)
     role = user.role
 
     if not req.stream:
         # 非流式：跑完整管线
-        final_state = await run_pipeline(
-            user_query=query,
-            user_id=user_id,
-            role=role,
-            project_id=project_id,
-        )
-        return _build_response(final_state, project_id)
-
-    # 流式：SSE
-    async def _sse():
-        try:
-            async for chunk in stream_pipeline(
+        with get_workspace().mutation_slot(project_id), use_gateway(gateway):
+            final_state = await run_pipeline(
                 user_query=query,
                 user_id=user_id,
                 role=role,
                 project_id=project_id,
-            ):
-                payload = {
-                    "object": "agent.chunk",
-                    "project_id": project_id,
-                    "node": chunk.get("node"),
-                    "role": chunk.get("role", "assistant"),
-                    "content": chunk.get("content", ""),
-                    "meta": chunk.get("meta", {}),
-                }
-                yield "data: %s\n\n" % json.dumps(payload, ensure_ascii=False)
+            )
+        return _build_response(final_state, project_id)
+
+    # 流式：SSE
+    async def _sse():
+        stream = stream_pipeline(query, user_id=user_id, role=role, project_id=project_id)
+        try:
+            with get_workspace().mutation_slot(project_id):
+                while True:
+                    with use_gateway(gateway):
+                        try:
+                            chunk = await stream.__anext__()
+                        except StopAsyncIteration:
+                            break
+                    payload = {
+                        "object": "agent.chunk",
+                        "project_id": project_id,
+                        "node": chunk.get("node"),
+                        "role": chunk.get("role", "assistant"),
+                        "content": chunk.get("content", ""),
+                        "meta": chunk.get("meta", {}),
+                    }
+                    yield "data: %s\n\n" % json.dumps(payload, ensure_ascii=False)
+        except AppError as e:
+            yield "data: %s\n\n" % json.dumps(
+                {"node": "error", "project_id": project_id, "content": e.message},
+                ensure_ascii=False,
+            )
         except Exception as e:
             logger.exception("流式生成失败: %s", e)
             err_payload = {
@@ -129,10 +143,12 @@ async def generate(
                 "project_id": project_id,
                 "node": "error",
                 "role": "assistant",
-                "content": "生成失败：%s" % e,
-                "meta": {"error": str(e)},
+                "content": "生成失败，请重试或联系管理员。",
             }
             yield "data: %s\n\n" % json.dumps(err_payload, ensure_ascii=False)
+        finally:
+            with use_gateway(gateway):
+                await stream.aclose()
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
@@ -169,28 +185,26 @@ def _build_response(state: Dict[str, Any], project_id: str) -> Dict[str, Any]:
 
 
 @router.get("/projects/{project_id}/files")
-async def list_project_files(
+def list_project_files(
     project_id: str,
     user: User = Depends(require_role("admin", "dev")),
 ):
     """列出项目文件树。"""
     ws = get_workspace()
-    if not ws.exists(project_id):
-        raise NotFoundError("项目不存在: %s" % project_id)
+    ws.require_project(project_id, str(user.id), user.role)
     entries = ws.list_files(project_id)
     return {"project_id": project_id, "entries": entries, "count": len(entries)}
 
 
 @router.get("/projects/{project_id}/file")
-async def read_project_file(
+def read_project_file(
     project_id: str,
     path: str = Query(..., description="相对项目根的文件路径"),
     user: User = Depends(require_role("admin", "dev")),
 ):
     """读取项目文件内容。"""
     ws = get_workspace()
-    if not ws.exists(project_id):
-        raise NotFoundError("项目不存在: %s" % project_id)
+    ws.require_project(project_id, str(user.id), user.role)
     try:
         content = ws.read_file(project_id, path)
     except FileNotFoundError:
@@ -198,15 +212,3 @@ async def read_project_file(
     except ValueError as e:
         raise AppError(str(e), status_code=400)
     return {"project_id": project_id, "path": path, "content": content}
-
-
-# ============================================================================
-# 接入说明（不修改 main.py）：
-# 在 backend/app/main.py 的 create_app() 中加入：
-#
-#     from app.agent.api import router as agent_router
-#     ...
-#     app.include_router(agent_router)
-#
-# 即可使本路由生效。当前为避免与并行子代理冲突 main.py，未自动 include。
-# ============================================================================

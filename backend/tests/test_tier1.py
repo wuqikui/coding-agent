@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from app.agent.nodes import _common
+from app.sandbox.runner import SandboxRunner
 from app.agent.build_loop import AutoFixer, BuildLoop, CompileError, reset_build_loop_for_test
 from app.agent.explorer import ExploreCorpus, _execute_tool, run_exploration
 from app.agent.fix_memory import FixMemory, error_sig, reset_fix_memory_for_test
@@ -97,7 +98,7 @@ def test_build_loop_memory_backfill_on_success():
         mem = FixMemory(os.path.join(td, "fix.db"))
         try:
             reset_build_loop_for_test()
-            loop = BuildLoop(memory=mem)
+            loop = BuildLoop(sandbox=SandboxRunner(mode="process"), memory=mem)
             result = _run(loop.run(root, ["main.py"]))
             assert result.status == "passed"
             # 找到补冒号修复对应的经验记录
@@ -129,16 +130,16 @@ def test_runtime_verification_catches_wrong_behavior():
         mem = FixMemory(os.path.join(td, "fix.db"))
         try:
             reset_build_loop_for_test()
-            loop = BuildLoop(memory=mem)
+            loop = BuildLoop(sandbox=SandboxRunner(mode="process"), memory=mem)
             result = _run(loop.run(root, ["main.py", "tests/test_main.py"]))
             print("  status=%s rounds=%d errors=%s" % (
                 result.status, result.rounds, [e.code for e in result.errors]))
             assert result.status == "failed", "行为错误必须被运行时验证拦截"
             assert any(e.code == "AssertionError" for e in result.errors), \
                 "应解析出 AssertionError（交 LLM 修复轮）"
-            # 经验记忆：该类断言失败无规则可修，应记为失败经验
+            # 无规则修改发生，不得记成一次失败的修复尝试。
             hits = [s for s in mem.stats()["entries"] if "AssertionError" in s["sig"]]
-            assert hits and hits[0]["success_count"] == 0
+            assert not hits
         finally:
             mem.close()
     print("[PASS] 运行时验证：pytest 断言失败进修复循环（编译通过 ≠ 正确）")

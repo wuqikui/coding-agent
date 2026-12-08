@@ -14,8 +14,6 @@ TR-10.1: 危险命令（rm/git push/删库等）返回 449 needs_confirm，前�
         confirm=true 才执行；block 级（不可逆，如 rm -rf /、mkfs、DROP）即便
         confirm=true 也拒绝。
 TR-10.2: readonly 角色调用任何工具返回 403。
-
-注意：本文件不修改 main.py。接入方式见文末注释。
 """
 from __future__ import annotations
 
@@ -104,10 +102,7 @@ class LintRequest(BaseModel):
 
 def _project_root(project_id: str, user: User) -> Path:
     """获取项目根目录，不存在则抛 NotFoundError。"""
-    ws = get_workspace()
-    if not ws.exists(project_id):
-        raise NotFoundError("项目不存在: %s" % project_id)
-    return ws.project_root(project_id)
+    return get_workspace().require_project(project_id, str(user.id), user.role)
 
 
 def _audit_tool(user: User, action: str, project_id: str, **extra) -> None:
@@ -130,11 +125,10 @@ def _audit_tool(user: User, action: str, project_id: str, **extra) -> None:
 
 
 @router.post("/file/read", dependencies=[_READ_WRITE_DEP])
-async def file_read(body: FileReadRequest, user: User = Depends(get_current_user)):
+def file_read(body: FileReadRequest, user: User = Depends(get_current_user)):
     """读项目文件（dev/admin）。"""
     ws = get_workspace()
-    if not ws.exists(body.project_id):
-        raise NotFoundError("项目不存在: %s" % body.project_id)
+    _project_root(body.project_id, user)
     try:
         content = ws.read_file(body.project_id, body.path)
     except FileNotFoundError:
@@ -146,15 +140,17 @@ async def file_read(body: FileReadRequest, user: User = Depends(get_current_user
 
 
 @router.post("/file/write", dependencies=[_READ_WRITE_DEP])
-async def file_write(body: FileWriteRequest, user: User = Depends(get_current_user)):
+def file_write(body: FileWriteRequest, user: User = Depends(get_current_user)):
     """写项目文件（dev/admin）。"""
     ws = get_workspace()
-    if not ws.exists(body.project_id):
-        raise NotFoundError("项目不存在: %s" % body.project_id)
+    _project_root(body.project_id, user)
     # 危险路径检测：禁止写 .git/、CI 配置等敏感路径
     _check_dangerous_path(body.path, user, body.project_id)
     try:
-        ws.write_file(body.project_id, body.path, body.content)
+        with ws.mutation_slot(body.project_id):
+            ws.write_file(body.project_id, body.path, body.content, overwrite=body.overwrite)
+    except FileExistsError:
+        raise AppError("文件已存在", status_code=409) from None
     except ValueError as e:
         raise AppError(str(e), status_code=400)
     _audit_tool(
@@ -165,16 +161,15 @@ async def file_write(body: FileWriteRequest, user: User = Depends(get_current_us
 
 
 @router.post("/file/list", dependencies=[_READ_WRITE_DEP])
-async def file_list(body: FileListRequest, user: User = Depends(get_current_user)):
+def file_list(body: FileListRequest, user: User = Depends(get_current_user)):
     """列项目文件树。"""
     ws = get_workspace()
-    if not ws.exists(body.project_id):
-        raise NotFoundError("项目不存在: %s" % body.project_id)
+    _project_root(body.project_id, user)
     entries = ws.list_files(body.project_id)
     if body.subpath:
         # 过滤到指定子路径下
         sub = body.subpath.strip("/").strip("\\")
-        entries = [e for e in entries if e["path"].startswith(sub)]
+        entries = [e for e in entries if e["path"] == sub or e["path"].startswith(sub + "/")]
     _audit_tool(user, "tool_file_list", body.project_id, subpath=body.subpath, count=len(entries))
     return {"project_id": body.project_id, "entries": entries, "count": len(entries)}
 
@@ -207,7 +202,7 @@ def _check_dangerous_path(path: str, user: User, project_id: str) -> None:
 
 
 @router.post("/search", dependencies=[_READ_WRITE_DEP])
-async def search(body: SearchRequest, user: User = Depends(get_current_user)):
+def search(body: SearchRequest, user: User = Depends(get_current_user)):
     """全局搜索：文件名匹配 + 内容 grep。"""
     root = _project_root(body.project_id, user)
     results: List[Dict] = []
@@ -217,12 +212,14 @@ async def search(body: SearchRequest, user: User = Depends(get_current_user)):
         for p in root.rglob("*"):
             if len(results) >= body.max_results:
                 break
-            if not p.is_file():
+            if not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(root):
                 continue
             rel = p.relative_to(root).as_posix()
             # 跳过 build/、.git/、node_modules/、__pycache__/
-            if any(seg in {"build", ".git", "node_modules", "__pycache__", ".venv"}
-                   for seg in p.parts):
+            if p.name == ".project.json" or any(
+                seg in {"build", ".git", "node_modules", "__pycache__", ".venv"}
+                for seg in Path(rel).parts
+            ):
                 continue
             # 文件名匹配
             if body.mode in ("filename", "both") and query_lower in rel.lower():
@@ -262,7 +259,7 @@ async def search(body: SearchRequest, user: User = Depends(get_current_user)):
 
 
 @router.post("/shell", dependencies=[_READ_WRITE_DEP])
-async def shell(body: ShellRequest, user: User = Depends(get_current_user)):
+def shell(body: ShellRequest, user: User = Depends(get_current_user)):
     """执行 shell（dev/admin）。
 
     - readonly 角色在依赖层被 403 拦截（TR-10.2）
@@ -330,7 +327,7 @@ async def shell(body: ShellRequest, user: User = Depends(get_current_user)):
 
 
 @router.post("/git-diff", dependencies=[_READ_WRITE_DEP])
-async def git_diff(body: GitDiffRequest, user: User = Depends(get_current_user)):
+def git_diff(body: GitDiffRequest, user: User = Depends(get_current_user)):
     """生成 git diff 建议。"""
     root = _project_root(body.project_id, user)
     sandbox = get_sandbox_runner()
@@ -359,7 +356,7 @@ async def git_diff(body: GitDiffRequest, user: User = Depends(get_current_user))
 
 
 @router.post("/test", dependencies=[_READ_WRITE_DEP])
-async def run_tests(body: TestRequest, user: User = Depends(get_current_user)):
+def run_tests(body: TestRequest, user: User = Depends(get_current_user)):
     """跑单测（pytest / go test / cargo test / npm test 自动识别）。"""
     root = _project_root(body.project_id, user)
     # 简单：按文件存在性决定测试框架
@@ -402,7 +399,7 @@ async def run_tests(body: TestRequest, user: User = Depends(get_current_user)):
 
 
 @router.post("/lint", dependencies=[_READ_WRITE_DEP])
-async def run_lint(body: LintRequest, user: User = Depends(get_current_user)):
+def run_lint(body: LintRequest, user: User = Depends(get_current_user)):
     """跑 lint（pylint / flake8 / cppcheck / clang-tidy）。"""
     root = _project_root(body.project_id, user)
     linter = body.linter
@@ -442,15 +439,3 @@ async def run_lint(body: LintRequest, user: User = Depends(get_current_user)):
         "stderr": result.stderr,
         "ok": result.ok,
     }
-
-
-# ============================================================================
-# 接入说明（不修改 main.py）：
-# 在 backend/app/main.py 的 create_app() 中加入：
-#
-#     from app.api.tools import router as tools_router
-#     ...
-#     app.include_router(tools_router)
-#
-# 即可使本路由生效。当前为避免与并行子代理冲突 main.py，未自动 include。
-# ============================================================================

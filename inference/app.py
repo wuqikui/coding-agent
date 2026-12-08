@@ -13,7 +13,6 @@
 import json
 import logging
 import os
-from typing import Optional
 
 import httpx
 from fastapi import FastAPI, Request
@@ -117,7 +116,18 @@ def _mock_reply(messages: list[dict]) -> str:
 
 @app.get("/health")
 async def health():
-    """存活探针。"""
+    """检查配置的模型服务是否可用。"""
+    if settings.INFERENCE_BACKEND != "mock":
+        upstream = _upstream_url()
+        try:
+            if upstream:
+                response = await _http.get(f"{upstream}/v1/models", timeout=4)
+                response.raise_for_status()
+                if response.json().get("data"):
+                    return {"status": "ok", "backend": settings.INFERENCE_BACKEND}
+        except (httpx.HTTPError, ValueError, AttributeError):
+            logger.warning("推理上游未就绪")
+        return JSONResponse({"status": "unavailable", "backend": settings.INFERENCE_BACKEND}, status_code=503)
     return {"status": "ok", "backend": settings.INFERENCE_BACKEND}
 
 
@@ -187,9 +197,9 @@ async def chat_completions(request: Request):
             async with _http.stream(
                 "POST", f"{upstream}/v1/chat/completions", json=proxy_body
             ) as resp:
+                resp.raise_for_status()
                 async for line in resp.aiter_lines():
-                    if line:
-                        yield f"{line}\n"
+                    yield f"{line}\n"
         except httpx.HTTPError as e:
             logger.error("上游流式失败: %s", e)
             err = json.dumps({"error": str(e)}, ensure_ascii=False)

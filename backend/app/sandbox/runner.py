@@ -137,6 +137,7 @@ class SandboxRunner:
         env: Optional[Dict[str, str]],
     ) -> CommandResult:
         merged_env = dict(os.environ)
+        merged_env.pop("CLOUD_MODEL_API_KEY", None)
         if env:
             merged_env.update(env)
         # Windows 上某些命令需要 cmd /c

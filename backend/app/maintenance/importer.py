@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
+import asyncio
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -130,7 +130,7 @@ class ModelImporter:
                 },
             )
             raise AppError(f"下载失败: {e}")
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             # 其他意外异常也清理临时文件
             self._safe_unlink(tmp_path)
             raise
@@ -157,14 +157,9 @@ class ModelImporter:
                 f"实际 {actual_sha[:16]}…"
             )
 
-        # 6. 移动到目标路径（如已存在则覆盖）
-        if dest_path.exists():
-            try:
-                dest_path.unlink()
-            except OSError:
-                pass
+        # 临时文件与目标同目录，原子替换保留失败前的旧版本。
         try:
-            shutil.move(str(tmp_path), str(dest_path))
+            os.replace(tmp_path, dest_path)
         except OSError as e:
             self._safe_unlink(tmp_path)
             self._audit.log(

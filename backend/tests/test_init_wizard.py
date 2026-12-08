@@ -111,17 +111,49 @@ def test_wizard_api_state_endpoint():
 
 
 def test_wizard_api_run_step_endpoint():
-    """POST /api/wizard/run 单步执行。"""
+    """已有管理员时，匿名调用不能重新执行向导。"""
     reset_wizard_for_test()
+    asyncio.run(get_wizard().run_step("create_admin"))
     r = client.post("/api/wizard/run", json={"step": "gpu_detect"})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["status"] in ("success", "skipped", "failed")
-    assert "state" in body
-    assert "duration_ms" in body
-    print("[PASS] POST /api/wizard/run step=gpu_detect → %s (%dms)" % (
-        body["status"], body.get("duration_ms", 0)
-    ))
+    assert r.status_code == 401, r.text
+
+
+def test_failed_credentials_write_allows_admin_creation_retry(monkeypatch):
+    from app.core import files
+
+    username = _unique_admin_name()
+    monkeypatch.setenv("INIT_ADMIN_USERNAME", username)
+    monkeypatch.setenv("INIT_ADMIN_PASSWORD", "wizard-retry-test-password")
+    reset_wizard_for_test()
+    wizard = get_wizard()
+
+    def fail_write(*args, **kwargs):
+        raise PermissionError("test credential write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(files, "atomic_write_text", fail_write)
+        assert asyncio.run(wizard.run_step("create_admin")).status == "failed"
+    assert asyncio.run(wizard.run_step("create_admin")).status == "success"
+
+
+def test_import_kb_distinguishes_empty_directory_from_failed_ingest(tmp_path, monkeypatch):
+    from app.api import knowledge
+
+    class FailingKnowledge:
+        def ingest(self, *args, **kwargs):
+            raise OSError("test index write failure")
+
+    wizard = get_wizard()
+    for channel in ("BUSINESS", "CODE", "BUILDOPS", "DATAAPI"):
+        monkeypatch.setattr(wizard.settings, f"KB_{channel}_PATH", str(tmp_path / channel))
+    monkeypatch.setattr(knowledge, "get_knowledge_base", FailingKnowledge)
+    assert asyncio.run(wizard.run_step("import_kb")).status == "skipped"
+    code = tmp_path / "CODE"
+    code.mkdir()
+    (code / "sample.py").write_text("answer = 42", encoding="utf-8")
+    failed = asyncio.run(wizard.run_step("import_kb"))
+    assert failed.status == "failed"
+    assert failed.data["failed_channels"] == ["code"]
 
 
 def test_wizard_api_reset_requires_auth():

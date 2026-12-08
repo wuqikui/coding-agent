@@ -12,7 +12,6 @@ import logging
 from typing import Any, Dict
 
 from app.agent.state import AgentState, append_message
-from app.audit.logger import AuditLogger  # noqa: F401  (类型提示)
 from app.deps import get_audit_logger
 from app.gateway.router import get_gateway_router
 from . import _common
@@ -77,7 +76,17 @@ async def generator_node(state: AgentState) -> Dict[str, Any]:
         )
     )
     if is_fix and build_log:
-        user_prompt += "\n上一轮构建日志（请据此最小化修复，只输出需要修改的文件）：\n%s\n" % build_log[:2000]
+        run_result = state.get("run_result") or {}
+        errors = run_result.get("errors") or []
+        user_prompt += "\n上一轮构建日志末尾：\n%s\n" % build_log[-4000:]
+        files = state.get("generated_files") or {}
+        error_paths = dict.fromkeys(error.get("file") for error in errors if error.get("file"))
+        budget = 8000
+        for path in error_paths:
+            if path in files and budget > 0:
+                snippet = files[path][:min(3000, budget)]
+                user_prompt += "\n文件 %s 的当前内容：\n%s\n" % (path, snippet)
+                budget -= len(snippet)
 
     raw = await _common.call_llm(
         router, user_id, role,

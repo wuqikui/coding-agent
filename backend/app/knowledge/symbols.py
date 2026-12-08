@@ -338,6 +338,11 @@ class SymbolGraph:
             logger.warning("读取 C++ 文件失败 %s: %s", file_path, e)
             return {"symbols": 0, "calls": 0}
 
+        return self.index_cpp_content(source, file_path)
+
+    def index_cpp_content(self, source: str, file_path: str) -> Dict[str, int]:
+        """索引调用方提供的 C++ 文本，路径只作来源标识。"""
+        path = Path(file_path)
         sym_count = 0
         call_count = 0
         file_sid: Optional[int] = None

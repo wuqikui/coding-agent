@@ -11,12 +11,13 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
-import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from threading import Lock
+from typing import Any, Dict, List
 
-from app.config import get_settings
 from app.core.exceptions import AppError
 from app.knowledge.channels import CHANNEL_DESCRIPTIONS, KnowledgeRouter
 from app.knowledge.classifier import DocumentClassifier
@@ -34,13 +35,11 @@ class KnowledgeBase:
     """四库隔离知识库统一管理器。"""
 
     def __init__(self) -> None:
-        self._settings = get_settings()
         self._vector_store = VectorStore()
         self._symbol_graph = SymbolGraph()
         self._router = KnowledgeRouter()
         self._classifier = DocumentClassifier()
-        # 复用 Embedder 仅用于查询向量生成（VectorStore 内部已持有，这里保留独立实例便于扩展）
-        self._embedder = Embedder()
+        self._ingest_lock = Lock()
 
     # ---- 入库 ----
 
@@ -80,6 +79,7 @@ class KnowledgeBase:
         # 实际写入
         by_channel: Dict[str, int] = {}
         total = 0
+        duplicates = 0
         primary_channel = channel  # 用于返回值
 
         for ch, docs in buckets.items():
@@ -89,29 +89,28 @@ class KnowledgeBase:
             if ch not in CHANNELS:
                 raise AppError(f"禁止跨库混检: 不允许查询 {ch}")
 
-            contents = [d.get("content", "") or "" for d in docs]
-            metadatas = [
-                {
-                    "filename": d.get("filename", ""),
-                    "source": d.get("source", ""),
-                    **{k: v for k, v in d.items() if k not in ("content", "filename", "source")},
-                }
-                for d in docs
-            ]
-            ids = [str(uuid.uuid4()) for _ in docs]
-
-            # code 通道额外建符号索引
-            if ch == "code":
-                self._index_code_documents(docs)
-
-            self._vector_store.add(
-                channel=ch,
-                documents=contents,
-                metadatas=metadatas,
-                ids=ids,
-            )
-            by_channel[ch] = by_channel.get(ch, 0) + len(docs)
-            total += len(docs)
+            unique = {}
+            for doc in docs:
+                content = doc.get("content") or ""
+                meta = {"filename": "", "source": "", **{k: v for k, v in doc.items() if k != "content"}}
+                meta = {key: value for key, value in meta.items() if value is not None}
+                payload = json.dumps([content, meta], sort_keys=True, ensure_ascii=False)
+                doc_id = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                unique[doc_id] = (content, meta)
+            with self._ingest_lock:
+                existing = self._vector_store.existing_ids(ch, list(unique))
+                pending = {key: value for key, value in unique.items() if key not in existing}
+                self._vector_store.add(
+                    channel=ch,
+                    documents=[value[0] for value in pending.values()],
+                    metadatas=[value[1] for value in pending.values()],
+                    ids=list(pending),
+                )
+                if ch == "code":
+                    self._index_code_documents([dict(meta, content=content) for content, meta in pending.values()])
+            by_channel[ch] = len(pending)
+            total += len(pending)
+            duplicates += len(docs) - len(pending)
             if ch == channel:
                 primary_channel = ch
 
@@ -123,6 +122,7 @@ class KnowledgeBase:
         )
         return {
             "ingested": total,
+            "duplicates": duplicates,
             "channel": primary_channel,
             "by_channel": by_channel,
         }
@@ -132,22 +132,16 @@ class KnowledgeBase:
         for d in docs:
             filename = d.get("filename", "") or ""
             content = d.get("content", "") or ""
-            if not filename:
+            if not filename or not content:
                 continue
             ext = Path(filename).suffix.lower()
             if ext not in _CODE_EXTS:
                 continue
-            # 优先按真实文件路径索引（若存在）；否则写临时文件再索引
-            real_path = Path(filename)
-            if real_path.exists() and real_path.is_file():
-                try:
-                    self._symbol_graph.index_file(str(real_path))
-                except Exception as e:
-                    logger.warning("符号索引失败 %s: %s", filename, e)
+            # filename 仅用于显示，索引内容始终来自文档本身。
+            if ext == ".py":
+                self._index_python_content(content, filename)
             else:
-                # 仅当内容存在时尝试临时索引（.py 才支持）
-                if ext == ".py" and content:
-                    self._index_python_content(content, filename)
+                self._symbol_graph.index_cpp_content(content, filename)
 
     def _index_python_content(self, source: str, display_path: str) -> None:
         """对内存中的 Python 源代码做符号索引（不落盘）。"""
@@ -160,7 +154,7 @@ class KnowledgeBase:
             return
 
         # 文件符号
-        file_sid = self._symbol_graph.add_symbol(
+        self._symbol_graph.add_symbol(
             name=Path(display_path).name,
             kind="file",
             file_path=display_path,
@@ -393,4 +387,4 @@ class KnowledgeBase:
 
     @property
     def embedder(self) -> Embedder:
-        return self._embedder
+        return self._vector_store.embedder

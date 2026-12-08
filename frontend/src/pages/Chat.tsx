@@ -1,9 +1,11 @@
-import { useState, useRef, useEffect } from 'react'
+import { lazy, Suspense, useState, useRef, useEffect } from 'react'
+import { Link } from 'react-router-dom'
 import {
   Layout,
   Input,
   Button,
   Space,
+  Spin,
   Tooltip,
   Empty,
   Tag,
@@ -20,33 +22,52 @@ import {
 import { useChatStore } from '../store/chat'
 import { useAuthStore } from '../store/auth'
 import FileTree from '../components/FileTree'
-import CodeEditor from '../components/CodeEditor'
 import Terminal from '../components/Terminal'
 import TaskBoard from '../components/TaskBoard'
+import api from '../api/client'
+import type { ConnectionMode } from '../api/client'
 
 const { Sider, Content } = Layout
+const CodeEditor = lazy(() => import('../components/CodeEditor'))
 
 type RightPanel = 'editor' | 'terminal' | 'tasks'
+type ActiveConnection = { mode: ConnectionMode; model_name: string; host?: string; configured: boolean; error?: string }
+const modeNames = { cloud: '云端模型', lan: '内网模型', mock: '演示模式' }
 
 export default function Chat() {
-  const { messages, isStreaming, projectId, sendMessage, stop, clear } = useChatStore()
+  const { messages, isStreaming, projectId, projectRevision, sendMessage, stop, clear } = useChatStore()
   const user = useAuthStore((s) => s.user)
-  const canShell = user?.role !== 'readonly'
+  const canShell = user?.role === 'admin' || user?.role === 'dev'
 
   const [input, setInput] = useState('')
+  const [connection, setConnection] = useState<ActiveConnection>()
+  const [connectionError, setConnectionError] = useState('')
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
   const [rightPanel, setRightPanel] = useState<RightPanel>('editor')
-  const [terminalOutput, setTerminalOutput] = useState('')
+  const latest = messages[messages.length - 1]
+  const terminalOutput = latest?.meta?.build_log ?? ''
   const endRef = useRef<HTMLDivElement>(null)
   const { token: themeToken } = theme.useToken()
 
-  // 当最新 assistant 消息带 build_log 时，同步到终端回放
   useEffect(() => {
-    const last = messages[messages.length - 1]
-    if (last?.role === 'assistant' && last.meta?.build_log) {
-      setTerminalOutput(last.meta.build_log)
-    }
-  }, [messages])
+    setSelectedFile(null)
+  }, [projectId])
+
+  useEffect(() => {
+    const request = new AbortController()
+    api.get<unknown, ActiveConnection>('/gateway/connection', { signal: request.signal }).then((data) => {
+      if (!request.signal.aborted) {
+        setConnection(data)
+        setConnectionError(data.error || '')
+      }
+    }).catch(() => {
+      if (!request.signal.aborted) {
+        setConnection(undefined)
+        setConnectionError('暂时无法读取模型连接，刷新页面后重试。')
+      }
+    })
+    return () => request.abort()
+  }, [isStreaming])
 
   // 自动滚动到底
   useEffect(() => {
@@ -55,14 +76,14 @@ export default function Chat() {
 
   const onSend = () => {
     const text = input.trim()
-    if (!text || isStreaming) return
+    if (!user || !text || isStreaming || !connection?.configured) return
     setInput('')
-    sendMessage(text)
+    void sendMessage(text, canShell, connection.mode)
   }
 
   const sidebar = (
     <Sider width={240} style={{ background: themeToken.colorBgContainer, overflow: 'auto' }}>
-      <FileTree projectId={projectId} onSelectFile={setSelectedFile} />
+      <FileTree projectId={projectId} revision={projectRevision} onSelectFile={setSelectedFile} />
     </Sider>
   )
 
@@ -106,13 +127,18 @@ export default function Chat() {
       </div>
       <div style={{ flex: 1, overflow: 'hidden' }}>
         {rightPanel === 'editor' && (
-          <CodeEditor projectId={projectId} filePath={selectedFile} />
+          projectId && selectedFile ? (
+            <Suspense fallback={<Spin />}>
+              <CodeEditor key={JSON.stringify([projectId, selectedFile, projectRevision])}
+                projectId={projectId} filePath={selectedFile} revision={projectRevision} />
+            </Suspense>
+          ) : <Empty description="从左侧选择文件查看代码" />
         )}
         {rightPanel === 'terminal' && canShell && (
           <Terminal projectId={projectId} output={terminalOutput} />
         )}
         {rightPanel === 'tasks' && (
-          <TaskBoard messages={messages} projectId={projectId} />
+          <TaskBoard messages={messages} projectId={projectId} isStreaming={isStreaming} />
         )}
         {rightPanel === 'terminal' && !canShell && (
           <div style={{ padding: 24, textAlign: 'center' }}>
@@ -135,12 +161,20 @@ export default function Chat() {
             minWidth: 0,
           }}
         >
+          <Space wrap style={{ padding: '8px 16px' }}>
+            {connection ? <Tag color={connection.mode === 'cloud' ? 'blue' : 'default'}>
+              {modeNames[connection.mode]}{connection.mode === 'mock' ? '' : ` · ${connection.model_name}`}
+            </Tag> : '正在读取模型连接'}
+            {connectionError || (connection?.mode === 'cloud'
+              ? `任务需求和相关代码上下文会发送至 ${connection.host || '模型供应商'}。` : '')}
+            {user?.role === 'admin' && <Link to="/admin?tab=model">配置模型</Link>}
+          </Space>
           {/* 消息列表 */}
           <div style={{ flex: 1, overflow: 'auto', padding: 16 }}>
             {messages.length === 0 ? (
               <Empty
                 style={{ marginTop: 80 }}
-                description="提交自然语言需求开始生成项目"
+                description={canShell ? '提交自然语言需求开始生成项目' : '输入问题开始对话'}
                 image={Empty.PRESENTED_IMAGE_SIMPLE}
               />
             ) : (
@@ -194,8 +228,8 @@ export default function Chat() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onPressEnter={onSend}
-                placeholder="例如：生成一个带 CMake 的 C++ 计算器 + FastAPI 后端 + React 前端的全栈项目"
-                disabled={isStreaming}
+                placeholder={canShell ? '描述要生成或修改的项目' : '输入问题'}
+                disabled={isStreaming || !user || !connection?.configured}
                 size="large"
               />
               {isStreaming ? (
@@ -203,7 +237,7 @@ export default function Chat() {
                   停止
                 </Button>
               ) : (
-                <Button type="primary" size="large" icon={<SendOutlined />} onClick={onSend}>
+                <Button type="primary" size="large" disabled={!user || !input.trim() || !connection?.configured} icon={<SendOutlined />} onClick={onSend}>
                   发送
                 </Button>
               )}

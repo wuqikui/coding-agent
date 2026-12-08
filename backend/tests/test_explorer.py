@@ -233,6 +233,44 @@ def test_explorer_registered_in_graph():
     print("[PASS] explorer 已注册到管线（retriever → explorer → architect）")
 
 
+def test_graph_invocation_and_stream_keep_same_retry_order(monkeypatch):
+    from app.agent import graph
+    from app.agent.state import append_message
+
+    def make_node(name):
+        async def node(state):
+            update = {"messages": append_message(state, name)}
+            if name == "runner":
+                is_retry = state["status"] == "failed"
+                update.update(status="done" if is_retry else "failed", fix_rounds=int(is_retry))
+            return update
+        return node
+
+    monkeypatch.setattr(graph, "NODES", {name: make_node(name) for name in graph.NODE_ORDER})
+    expected = [
+        "planner", "retriever", "explorer", "architect", "generator", "writer", "runner",
+        "generator", "writer", "runner", "finalizer",
+    ]
+
+    async def verify():
+        result = await graph.run_pipeline("test")
+        events = [event async for event in graph.stream_pipeline("test")]
+        assert [message["content"] for message in result["messages"]] == expected
+        assert [event["node"] for event in events] == expected
+        assert [event["content"] for event in events] == expected
+        assert result["fix_rounds"] == 1
+        assert result["status"] == "done"
+
+    async def run():
+        if graph._HAS_LANGGRAPH:
+            assert not isinstance(graph.build_agent_graph(), graph.FallbackGraph)
+            await verify()
+        monkeypatch.setattr(graph, "_HAS_LANGGRAPH", False)
+        await verify()
+
+    _run(run())
+
+
 if __name__ == "__main__":
     test_corpus_glob()
     test_corpus_grep()

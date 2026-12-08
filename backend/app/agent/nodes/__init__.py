@@ -31,18 +31,6 @@ __all__ = [
     "NODES",
 ]
 
-# 节点执行顺序（与 graph.py 的边一致）
-NODE_ORDER: List[str] = [
-    "planner",
-    "retriever",
-    "explorer",
-    "architect",
-    "generator",
-    "writer",
-    "runner",
-    "finalizer",
-]
-
 # 名称 → 节点函数
 NODES: Dict[str, Callable[[AgentState], Awaitable[Dict]]] = {
     "planner": plan_node,
@@ -54,3 +42,5 @@ NODES: Dict[str, Callable[[AgentState], Awaitable[Dict]]] = {
     "runner": runner_node,
     "finalizer": finalizer_node,
 }
+
+NODE_ORDER: List[str] = list(NODES)

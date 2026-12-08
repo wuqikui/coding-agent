@@ -5,12 +5,13 @@ hash_curr = sha256(hash_prev + sha256(规范化内容))。
 文件以 JSONL 追加写入，不可改写历史。
 """
 import json
-import hashlib
 import uuid
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+
+from app.audit.chain import compute_entry_hash
 
 
 class AuditLogger:
@@ -42,15 +43,6 @@ class AuditLogger:
                 except json.JSONDecodeError:
                     continue
         return last
-
-    @staticmethod
-    def _compute_hash(entry: dict, hash_prev: str) -> str:
-        """hash_curr = sha256(hash_prev + sha256(canonical_json(content_without_hashes)))。"""
-        content = {k: v for k, v in entry.items() if k not in ("hash_prev", "hash_curr")}
-        content_str = json.dumps(content, sort_keys=True, ensure_ascii=False)
-        content_hash = hashlib.sha256(content_str.encode("utf-8")).hexdigest()
-        combined = hash_prev + content_hash
-        return hashlib.sha256(combined.encode("utf-8")).hexdigest()
 
     # ---- 公开 API ----
 
@@ -89,7 +81,7 @@ class AuditLogger:
 
         with self._lock:
             entry["hash_prev"] = self._last_hash
-            entry["hash_curr"] = self._compute_hash(entry, self._last_hash)
+            entry["hash_curr"] = compute_entry_hash(entry, self._last_hash)
             with open(self._log_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             self._last_hash = entry["hash_curr"]

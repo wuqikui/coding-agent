@@ -40,8 +40,6 @@ def _estimate_arch(model_params_b: float):
     优先查已知规格表；未知规格按最近已知点幂律缩放（经验近似）。
     返回 (num_layers, hidden_dim)。
     """
-    import math
-
     if model_params_b <= 0:
         return 0, 0
     # 命中已知规格

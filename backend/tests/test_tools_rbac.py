@@ -8,6 +8,7 @@
 import os
 import sys
 import asyncio
+import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -168,12 +169,11 @@ def test_shell_dangerous_needs_confirm():
     """TR-10.1: 危险命令返回 449 needs_confirm。"""
     asyncio.run(_seed_user("dev_user", "dev"))
     token = _login("dev_user")
-    admin_token = _login("admin_user")
 
     r = client.post(
         "/api/agent/generate",
         json={"messages": [{"role": "user", "content": "python demo"}], "stream": False},
-        headers=_auth_header(admin_token),
+        headers=_auth_header(token),
     )
     pid = r.json()["project_id"]
 
@@ -203,12 +203,11 @@ def test_shell_block_level_rejected_even_with_confirm():
     """TR-10.1: 不可逆命令即便 confirm=true 也 403。"""
     asyncio.run(_seed_user("dev_user2", "dev"))
     token = _login("dev_user2")
-    admin_token = _login("admin_user")
 
     r = client.post(
         "/api/agent/generate",
         json={"messages": [{"role": "user", "content": "python x"}], "stream": False},
-        headers=_auth_header(admin_token),
+        headers=_auth_header(token),
     )
     pid = r.json()["project_id"]
 
@@ -226,12 +225,11 @@ def test_file_read_write_list():
     """文件读写冒烟。"""
     asyncio.run(_seed_user("dev_user3", "dev"))
     token = _login("dev_user3")
-    admin_token = _login("admin_user")
 
     r = client.post(
         "/api/agent/generate",
         json={"messages": [{"role": "user", "content": "python file test"}], "stream": False},
-        headers=_auth_header(admin_token),
+        headers=_auth_header(token),
     )
     pid = r.json()["project_id"]
 
@@ -268,12 +266,11 @@ def test_file_write_dangerous_path_forbidden():
     """CI/CD 与 git 内部路径禁止写入。"""
     asyncio.run(_seed_user("dev_user4", "dev"))
     token = _login("dev_user4")
-    admin_token = _login("admin_user")
 
     r = client.post(
         "/api/agent/generate",
         json={"messages": [{"role": "user", "content": "x"}], "stream": False},
-        headers=_auth_header(admin_token),
+        headers=_auth_header(token),
     )
     pid = r.json()["project_id"]
 
@@ -294,12 +291,11 @@ def test_search():
     """全局搜索冒烟。"""
     asyncio.run(_seed_user("dev_user5", "dev"))
     token = _login("dev_user5")
-    admin_token = _login("admin_user")
 
     r = client.post(
         "/api/agent/generate",
         json={"messages": [{"role": "user", "content": "calculator"}], "stream": False},
-        headers=_auth_header(admin_token),
+        headers=_auth_header(token),
     )
     pid = r.json()["project_id"]
 
@@ -312,6 +308,44 @@ def test_search():
     assert r.status_code == 200, r.text
     assert r.json()["count"] >= 1, "应至少匹配到 1 个结果"
     print("[PASS] search 通过，命中 %d 个" % r.json()["count"])
+
+
+def test_streamed_project_is_visible_only_to_owner_and_admin():
+    asyncio.run(_seed_user("project_owner", "dev"))
+    asyncio.run(_seed_user("other_developer", "dev"))
+    owner = _auth_header(_login("project_owner"))
+    other = _auth_header(_login("other_developer"))
+    request = {"messages": [{"role": "user", "content": "python calculator"}], "stream": True}
+    response = client.post("/api/agent/generate", json=request, headers=owner)
+    assert response.status_code == 200, response.text
+    chunks = [json.loads(line[6:]) for line in response.text.splitlines()
+              if line.startswith("data: ") and line != "data: [DONE]"]
+    assert chunks[0]["node"] == "planner"
+    assert chunks[-1]["node"] == "finalizer"
+    assert all(chunk["content"] for chunk in chunks)
+    project_id = chunks[-1]["project_id"]
+    files_url = f"/api/agent/projects/{project_id}/files"
+    assert client.get(files_url, headers=owner).json()["count"] > 0
+    assert client.get(files_url, headers=other).status_code == 404
+    assert client.get(files_url, headers=_auth_header(_login("admin_user"))).status_code == 200
+    assert client.post("/api/agent/generate", json={**request, "project_id": project_id}, headers=other).status_code == 404
+
+
+def test_file_save_conflicts_with_generation():
+    from app.agent.workspace import get_workspace
+
+    asyncio.run(_seed_user("save_owner", "dev"))
+    headers = _auth_header(_login("save_owner"))
+    owner = client.get("/api/auth/me", headers=headers).json()["id"]
+    ws = get_workspace()
+    project = ws.create_project(str(owner), "save")
+    request = {"project_id": project, "path": "notes.md", "content": "draft"}
+    ws.write_file(project, "notes.md", "original")
+    with ws.mutation_slot(project):
+        assert client.post("/api/tools/file/write", headers=headers, json=request).status_code == 409
+    assert ws.read_file(project, "notes.md") == "original"
+    assert client.post("/api/tools/file/write", headers=headers, json=request).status_code == 200
+    assert ws.read_file(project, "notes.md") == "draft"
 
 
 def test_openapi_includes_tools_routes():

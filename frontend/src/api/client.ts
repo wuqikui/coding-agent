@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { createParser } from 'eventsource-parser'
 
 const api = axios.create({ baseURL: '/api', timeout: 120000 })
 
@@ -20,33 +21,65 @@ api.interceptors.response.use(
 
 export default api
 
+export type ConnectionMode = 'mock' | 'lan' | 'cloud'
+
 // --- SSE 流式聊天 ---
-export async function* streamChat(messages: any[], opts: { model?: string; signal?: AbortSignal } = {}) {
+export interface AgentMeta {
+  files?: string[]
+  build_log?: string
+  build_status?: string
+  build_components?: { type: string; path: string; status: string }[]
+  fix_rounds?: number
+  rounds?: number
+  status?: string
+}
+
+interface AgentChunk {
+  project_id: string
+  node: string
+  content: string
+  meta?: AgentMeta
+}
+
+export async function* streamChat(
+  messages: { role: string; content: string }[],
+  opts: { projectId: string | null; signal: AbortSignal; connectionMode: ConnectionMode },
+) {
   const res = await fetch('/api/agent/generate', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${localStorage.getItem('token')}`,
     },
-    body: JSON.stringify({ messages, stream: true, ...opts }),
+    body: JSON.stringify({ messages, stream: true, project_id: opts.projectId, connection_mode: opts.connectionMode }),
     signal: opts.signal,
   })
-  if (!res.ok) throw new Error(`SSE 连接失败: ${res.status}`)
-  const reader = res.body!.getReader()
+  if (!res.ok) {
+    const error = await res.json().catch(() => null)
+    throw new Error(error?.error || `SSE 连接失败: ${res.status}`)
+  }
+  if (!res.body) throw new Error('生成响应为空')
+  const reader = res.body.getReader()
   const decoder = new TextDecoder()
-  let buffer = ''
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split('\n')
-    buffer = lines.pop() || ''
-    for (const line of lines) {
-      if (line.startsWith('data: ')) {
-        const data = line.slice(6)
-        if (data === '[DONE]') return
-        try { yield JSON.parse(data) } catch { /* 跳过非 JSON 行 */ }
+  const events: (AgentChunk | '[DONE]')[] = []
+  const parser = createParser((event) => {
+    if (event.type === 'event') {
+      events.push(event.data === '[DONE]' ? '[DONE]' : JSON.parse(event.data))
+    }
+  })
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) throw new Error('生成连接提前结束')
+      parser.feed(decoder.decode(value, { stream: true }))
+      for (const event of events.splice(0)) {
+        if (event === '[DONE]') return
+        if (event.node === 'error') throw new Error(event.content || '生成失败')
+        yield event
       }
     }
+  } finally {
+    void reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
 }

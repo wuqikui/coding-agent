@@ -25,7 +25,6 @@ import json
 import logging
 import os
 import secrets
-import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -196,6 +195,12 @@ class InitWizard:
             if idx + 1 < len(STEP_ORDER):
                 self._state.current_step = STEP_ORDER[idx + 1]
             self._state.last_error = None
+        else:
+            self._state.last_error = result.message
+            self._state.current_step = step
+            self._state.completed_steps = [
+                done for done in self._state.completed_steps if STEP_ORDER.index(done) < STEP_ORDER.index(step)
+            ]
         self._save_state()
         return result
 
@@ -341,6 +346,8 @@ class InitWizard:
         }
         text_exts = (".txt", ".md", ".rst", ".py", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".json", ".yaml", ".yml", ".toml", ".sh", ".ps1", ".bat")
         total_ingested = 0
+        duplicates = 0
+        failures = set()
         by_channel: Dict[str, int] = {}
         for ch, path_str in channel_paths.items():
             path = Path(path_str)
@@ -354,6 +361,8 @@ class InitWizard:
                 try:
                     content = p.read_text(encoding="utf-8", errors="ignore")
                 except OSError:
+                    logger.warning("无法读取知识库文件 %s", p)
+                    failures.add(ch)
                     continue
                 if not content.strip():
                     continue
@@ -367,17 +376,37 @@ class InitWizard:
                     result = kb.ingest(ch, docs, auto_classify=False)
                     count = int(result.get("ingested", 0))
                     total_ingested += count
+                    duplicates += result.get("duplicates", 0)
                     by_channel[ch] = count
                 except Exception as e:
                     logger.warning("通道 %s 入库失败: %s", ch, e)
+                    failures.add(ch)
                     by_channel[ch] = 0
             else:
                 by_channel[ch] = 0
         self._state.context["kb_ingested"] = {
             "total": total_ingested,
             "by_channel": by_channel,
+            "duplicates": duplicates,
+            "failed_channels": sorted(failures),
         }
         elapsed = int((time.time() - start) * 1000)
+        if failures:
+            return StepResult(
+                step="import_kb",
+                status="failed",
+                message="知识库读取或入库失败，涉及通道：" + "、".join(sorted(failures)),
+                data=self._state.context["kb_ingested"],
+                duration_ms=elapsed,
+            )
+        if total_ingested == 0 and duplicates:
+            return StepResult(
+                step="import_kb",
+                status="success",
+                message="文档已经入库，本次跳过 %d 条重复记录" % duplicates,
+                data=self._state.context["kb_ingested"],
+                duration_ms=elapsed,
+            )
         if total_ingested == 0:
             return StepResult(
                 step="import_kb",
@@ -431,6 +460,7 @@ class InitWizard:
         from sqlalchemy import select as sa_select
         from app.auth.local import hash_password
         from app.auth.models import ROLE_ADMIN, User
+        from app.core.files import atomic_write_text
         from app.models.db import async_session, init_db
         start = time.time()
         await init_db()
@@ -439,10 +469,17 @@ class InitWizard:
         if not admin_password:
             # 生成一次性密码
             admin_password = secrets.token_urlsafe(12)
+        cred_file = Path(self.settings.AUDIT_LOG_PATH).parent / "admin.initial-creds.txt"
         async with async_session() as s:
             result = await s.execute(sa_select(User).where(User.username == admin_username))
             existing = result.scalar_one_or_none()
             if existing is not None:
+                if existing.role != ROLE_ADMIN or not existing.is_active:
+                    return StepResult(
+                        step="create_admin",
+                        status="failed",
+                        message="初始管理员用户名已被普通账号或停用账号占用",
+                    )
                 elapsed = int((time.time() - start) * 1000)
                 return StepResult(
                     step="create_admin",
@@ -458,19 +495,15 @@ class InitWizard:
                 is_active=True,
             )
             s.add(u)
+            await s.flush()
+            atomic_write_text(
+                cred_file,
+                "首次登录凭据：\n  username: %s\n  password: %s\n（首次登录后请立即修改）\n"
+                % (admin_username, admin_password),
+                preserve_mode=False,
+            )
             await s.commit()
         elapsed = int((time.time() - start) * 1000)
-        # 把初始密码写到一个一次性文件（管理员首次登录后改）
-        cred_file = Path(self.settings.AUDIT_LOG_PATH).parent / "admin.initial-creds.txt"
-        try:
-            cred_file.write_text(
-                "首次登录凭据：\n  username: %s\n  password: %s\n（首次登录后请立即修改）\n" % (
-                    admin_username, admin_password,
-                ),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
         return StepResult(
             step="create_admin",
             status="success",

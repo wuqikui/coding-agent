@@ -2,8 +2,6 @@
 # 内网离线 AI Coding Agent 系统 - 一键部署
 # 用法: docker compose up -d
 # ============================================================
-version: "3.9"
-
 services:
   # --- 前端 (React + Vite + AntD, nginx 托管构建产物) ---
   frontend:
@@ -11,7 +9,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     ports:
-      - "${FRONTEND_PORT:-3000}:80"
+      - "${HOST_BIND_ADDRESS:-0.0.0.0}:${FRONTEND_PORT:-3000}:80"
     depends_on:
       backend:
         condition: service_healthy
@@ -25,8 +23,10 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     ports:
-      - "${BACKEND_PORT:-8000}:8000"
+      - "${HOST_BIND_ADDRESS:-0.0.0.0}:${BACKEND_PORT:-8000}:8000"
     env_file: .env
+    environment:
+      INFERENCE_BASE_URL: ${INFERENCE_BASE_URL:-http://inference:8001}
     volumes:
       - workspace-data:/app/data/workspace
       - kb-data:/app/data/kb

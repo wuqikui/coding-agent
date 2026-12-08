@@ -10,16 +10,19 @@ import json
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.core.exceptions import AppError
+from app.auth.models import User
+from app.deps import get_current_user
+from app.gateway.connection import Mode
 from app.gateway.router import get_gateway_router
 
 logger = logging.getLogger("agent.api.gateway")
 
-router = APIRouter(prefix="/api/gateway", tags=["gateway"])
+router = APIRouter(prefix="/api/gateway", tags=["gateway"], dependencies=[Depends(get_current_user)])
 
 
 # --- 请求/响应模型 ---
@@ -33,8 +36,9 @@ class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(default_factory=list)
     model: Optional[str] = None
     temperature: float = 0.7
-    max_tokens: int = 2048
+    max_tokens: int = Field(2048, ge=1)
     stream: bool = False
+    connection_mode: Optional[Mode] = None
 
 
 # --- 路由 ---
@@ -53,11 +57,14 @@ async def health():
     gw = get_gateway_router()
     return await gw.health()
 
+@router.get("/connection")
+async def active_connection():
+    return get_gateway_router().connection_status()
 
 @router.get("/recommend")
 async def recommend(
     gpu_count: int = Query(1, ge=1, description="GPU 数量"),
-    vram_per_gpu: float = Query(24.0, ge=0, description="单卡显存（GB）"),
+    vram_per_gpu: float = Query(24.0, gt=0, description="单卡显存（GB）"),
 ):
     """显存自适应推荐（依据 GPU 数量与单卡显存）。"""
     gw = get_gateway_router()
@@ -67,8 +74,7 @@ async def recommend(
 @router.post("/chat")
 async def chat(
     req: ChatRequest,
-    user_id: str = Query("anonymous", description="调用者用户 ID（待鉴权中间件注入）"),
-    role: str = Query("user", description="调用者角色"),
+    user: User = Depends(get_current_user),
 ):
     """Chat completions，OpenAI 兼容。
 
@@ -76,12 +82,16 @@ async def chat(
     stream=False 时返回 JSON。
     """
     gw = get_gateway_router()
+    gw.require_configured()
+    if req.connection_mode and req.connection_mode != gw.connection_status()["mode"]:
+        raise AppError("模型连接已切换，请确认新的数据去向后再发送", status_code=409)
+    user_id, role = str(user.id), user.role
     # 转为纯 dict 列表交给适配器
     messages = [m.model_dump() for m in req.messages]
     if not messages:
         raise AppError("messages 不能为空", status_code=400)
 
-    model = req.model
+    model = req.model or gw.model_name
     temperature = req.temperature
     max_tokens = req.max_tokens
 
@@ -98,7 +108,7 @@ async def chat(
         )
         return {
             "object": "chat.completion",
-            "model": model or "mock",
+            "model": model,
             "choices": [
                 {
                     "index": 0,
@@ -122,7 +132,7 @@ async def chat(
         async for chunk in gen:
             payload = {
                 "object": "chat.completion.chunk",
-                "model": model or "mock",
+                "model": model,
                 "choices": [
                     {
                         "index": 0,

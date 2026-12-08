@@ -53,22 +53,13 @@ def _runner_route(state: Dict[str, Any]) -> str:
 def _build_langgraph():
     """用 langgraph 构建编译图。"""
     g = StateGraph(AgentState)
-    g.add_node("planner", NODES["planner"])
-    g.add_node("retriever", NODES["retriever"])
-    g.add_node("explorer", NODES["explorer"])
-    g.add_node("architect", NODES["architect"])
-    g.add_node("generator", NODES["generator"])
-    g.add_node("writer", NODES["writer"])
-    g.add_node("runner", NODES["runner"])
-    g.add_node("finalizer", NODES["finalizer"])
-    g.set_entry_point("planner")
-    g.add_edge("planner", "retriever")
-    g.add_edge("retriever", "explorer")
-    g.add_edge("explorer", "architect")
-    g.add_edge("architect", "generator")
-    g.add_edge("generator", "writer")
-    g.add_edge("writer", "runner")
-    # 失败重试：runner 失败 → generator（Task 8 接真实编译+修复循环，此处先单次重试）
+    for name in NODE_ORDER:
+        g.add_node(name, NODES[name])
+    # finalizer 由 runner 的条件边进入。
+    linear_order = NODE_ORDER[:-1]
+    g.set_entry_point(linear_order[0])
+    for current, following in zip(linear_order, linear_order[1:]):
+        g.add_edge(current, following)
     g.add_conditional_edges("runner", _runner_route)
     g.add_edge("finalizer", END)
     return g.compile()
@@ -85,48 +76,38 @@ class FallbackGraph:
 
     name = "FallbackGraph"
 
-    async def ainvoke(self, input_state: Dict[str, Any], config: Optional[Dict] = None) -> Dict[str, Any]:
-        """顺序执行全部节点，返回最终 state。"""
-        state: Dict[str, Any] = dict(input_state)
-        # 固定前序
-        for name in ("planner", "retriever", "explorer", "architect"):
+    @staticmethod
+    async def _run_nodes(state: Dict[str, Any]) -> AsyncIterator[str]:
+        build_start = NODE_ORDER.index("generator")
+        for name in NODE_ORDER[:build_start]:
             state.update(await NODES[name](state))
-        # generator → writer → runner，带单次修复重试
-        for _ in range(2):  # 至多 2 轮（首次 + 1 次重试）
-            state.update(await NODES["generator"](state))
-            state.update(await NODES["writer"](state))
-            state.update(await NODES["runner"](state))
+            yield name
+
+        for _ in range(2):
+            for name in NODE_ORDER[build_start:-1]:
+                state.update(await NODES[name](state))
+                yield name
             if _runner_route(state) != "generator":
                 break
         state.update(await NODES["finalizer"](state))
+        yield "finalizer"
+
+    async def ainvoke(self, input_state: Dict[str, Any], config: Optional[Dict] = None) -> Dict[str, Any]:
+        """顺序执行全部节点，返回最终 state。"""
+        state = dict(input_state)
+        async for _ in self._run_nodes(state):
+            pass
         return state
 
     async def astream(self, input_state: Dict[str, Any], config: Optional[Dict] = None) -> AsyncIterator[Dict[str, Any]]:
-        """顺序执行，每个节点完成后 yield 其新追加的消息。"""
-        state: Dict[str, Any] = dict(input_state)
+        """每个节点完成后发送新追加的消息。"""
+        state = dict(input_state)
         prev_msg_count = len(state.get("messages") or [])
-
-        async def _run_node(name: str) -> AsyncIterator[Dict[str, Any]]:
-            nonlocal prev_msg_count
-            state.update(await NODES[name](state))
-            msgs = state.get("messages") or []
-            for m in msgs[prev_msg_count:]:
-                yield {"node": name, **m}
-            prev_msg_count = len(msgs)
-
-        for name in ("planner", "retriever", "explorer", "architect"):
-            async for chunk in _run_node(name):
-                yield chunk
-
-        for attempt in range(2):
-            for name in ("generator", "writer", "runner"):
-                async for chunk in _run_node(name):
-                    yield chunk
-            if _runner_route(state) != "generator":
-                break
-
-        async for chunk in _run_node("finalizer"):
-            yield chunk
+        async for name in self._run_nodes(state):
+            messages = state.get("messages") or []
+            for message in messages[prev_msg_count:]:
+                yield {"node": name, **message}
+            prev_msg_count = len(messages)
 
 
 # ---- 统一构建入口 ----
@@ -183,9 +164,14 @@ async def stream_pipeline(
         project_id=project_id,
         project_name=project_name,
     )
-    if hasattr(graph, "astream"):
+    if isinstance(graph, FallbackGraph):
         async for chunk in graph.astream(state):
             yield chunk
-    else:
-        async for chunk in FallbackGraph().astream(state):
-            yield chunk
+        return
+    message_count = len(state["messages"])
+    async for update in graph.astream(state, stream_mode="updates"):
+        for node, values in update.items():
+            messages = (values or {}).get("messages") or []
+            for message in messages[message_count:]:
+                yield {"node": node, **message}
+            message_count = max(message_count, len(messages))

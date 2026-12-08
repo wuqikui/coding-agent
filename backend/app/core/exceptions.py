@@ -43,7 +43,13 @@ async def app_error_handler(request: Request, exc: AppError):
 async def validation_error_handler(request: Request, exc: RequestValidationError):
     return JSONResponse(
         status_code=422,
-        content={"error": "参数校验失败", "detail": exc.errors()},
+        content={
+            "error": "参数校验失败",
+            "detail": [
+                {key: value for key, value in error.items() if key in ("loc", "msg", "type")}
+                for error in exc.errors()
+            ],
+        },
     )
 
 

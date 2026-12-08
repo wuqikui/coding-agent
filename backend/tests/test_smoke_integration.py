@@ -31,42 +31,18 @@ def test_auth_flow():
 
 
 def test_gateway_endpoints():
-    # 健康检查
-    r = client.get("/api/gateway/health")
-    assert r.status_code == 200, r.text
-    print(f"[PASS] /api/gateway/health -> {r.json()}")
-
-    # 模型列表
-    r = client.get("/api/gateway/models")
-    assert r.status_code == 200, r.text
-    print(f"[PASS] /api/gateway/models -> {r.json()}")
-
-    # 推荐
-    r = client.get("/api/gateway/recommend")
-    assert r.status_code == 200, r.text
-    print(f"[PASS] /api/gateway/recommend -> {r.json()}")
-
-    # 非流式 chat（mock）
-    r = client.post(
-        "/api/gateway/chat",
-        json={"messages": [{"role": "user", "content": "生成一个 CMake 项目"}], "stream": False},
-    )
-    assert r.status_code == 200, r.text
-    out = r.json()
-    assert "content" in out or "choices" in out, out
-    print(f"[PASS] /api/gateway/chat (mock 非流式) -> {str(out)[:80]}")
+    for endpoint in ("health", "models", "recommend"):
+        r = client.get(f"/api/gateway/{endpoint}")
+        assert r.status_code == 401, r.text
+    r = client.post("/api/gateway/chat", json={"messages": [{"role": "user", "content": "demo"}]})
+    assert r.status_code == 401, r.text
 
 
 def test_knowledge_endpoints():
-    # 统计（空库也应返回 200）
     r = client.get("/api/knowledge/stats")
-    assert r.status_code == 200, r.text
-    print(f"[PASS] /api/knowledge/stats -> {r.json()}")
-
-    # 非法通道
-    r = client.post("/api/knowledge/search/invalid_channel", json={"query": "x", "k": 3})
-    assert r.status_code in (400, 404), r.text
-    print(f"[PASS] /api/knowledge/search/invalid_channel -> {r.status_code}")
+    assert r.status_code == 401, r.text
+    r = client.post("/api/knowledge/search", json={"channel": "code", "query": "demo"})
+    assert r.status_code == 401, r.text
 
 
 def test_openapi_schema():

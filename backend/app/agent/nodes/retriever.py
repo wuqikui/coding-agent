@@ -6,7 +6,6 @@ from typing import Any, Dict, List
 
 from app.agent.state import AgentState, append_message
 from app.agent.style import CodeStyleProfile, detect_style, get_language_default, merge_styles
-from . import _common  # noqa: F401  (保持导入位置)
 
 logger = logging.getLogger("agent.nodes.retriever")
 

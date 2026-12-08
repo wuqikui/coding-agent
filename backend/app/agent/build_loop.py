@@ -21,12 +21,26 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.agent.fix_memory import error_sig, get_fix_memory
 from app.sandbox.runner import CommandResult, SandboxRunner
 
 logger = logging.getLogger("agent.build_loop")
+
+# 清单匹配按这里的顺序取第一个命中。
+_MANIFEST_TYPES = {
+    "cmakelists.txt": "cmake",
+    "makefile": "make",
+    "package.json": "node",
+    "cargo.toml": "rust",
+    "go.mod": "go",
+    "pom.xml": "java",
+    "pyproject.toml": "python",
+    "requirements.txt": "python",
+    "setup.py": "python",
+}
 
 
 # ============================================================================
@@ -78,6 +92,7 @@ class BuildResult:
     errors: List[CompileError] = field(default_factory=list)
     fixes: List[FixAction] = field(default_factory=list)
     project_type: str = ""
+    components: List[Dict[str, str]] = field(default_factory=list)
     artifacts: List[str] = field(default_factory=list)
     linter_findings: List[CompileError] = field(default_factory=list)
     memory_notes: List[str] = field(default_factory=list)
@@ -92,6 +107,7 @@ class BuildResult:
                 for f in self.fixes
             ],
             "project_type": self.project_type,
+            "components": self.components,
             "artifacts": self.artifacts,
             "linter_findings": [e.to_dict() for e in self.linter_findings],
             "memory_notes": self.memory_notes,
@@ -462,6 +478,7 @@ class AutoFixer:
         abs_path = self._resolve_path(rel_path)
         if abs_path is None or not abs_path.exists():
             return [FixAction(file=rel_path, description="文件未找到，跳过", applied=False)]
+        rel_path = abs_path.relative_to(self.root.resolve()).as_posix()
         try:
             original = abs_path.read_text(encoding="utf-8")
         except Exception as e:
@@ -626,6 +643,8 @@ class AutoFixer:
             pass
         # 幂等：已写入则跳过
         req_path = self.root / "requirements.txt"
+        if self._resolve_path("requirements.txt") is None:
+            return FixAction(file="requirements.txt", description="依赖清单路径不在项目内", applied=False)
         existing = ""
         try:
             if req_path.exists():
@@ -683,23 +702,13 @@ class AutoFixer:
     def _resolve_path(self, rel_path: str) -> Optional[Path]:
         """把错误里的 file 路径解析到项目根下。"""
         try:
-            # 可能是绝对路径 / 相对路径 / 带 build/ 前缀
-            p = Path(rel_path)
-            if p.is_absolute():
-                # 看是否在项目根下
-                try:
-                    rel = p.relative_to(self.root.resolve())
-                    return self.root / rel
-                except ValueError:
-                    pass
-            # 去掉 build/ 前缀
-            rel_norm = rel_path.replace("\\", "/").lstrip("./")
-            for prefix in ("build/", "../build/", "./build/"):
-                if rel_norm.startswith(prefix):
-                    rel_norm = rel_norm[len(prefix):]
-                    break
-            return (self.root / rel_norm).resolve()
-        except Exception:
+            root = self.root.resolve()
+            path = Path(rel_path)
+            target = (root / path).resolve()
+            if not target.is_relative_to(root) or target in (root, root / ".project.json"):
+                return None
+            return target
+        except (OSError, RuntimeError, ValueError):
             return None
 
 
@@ -732,9 +741,10 @@ class CCPlusRuleScanner:
 
     def scan(self, root: Path, files: List[str]) -> List[CompileError]:
         findings: List[CompileError] = []
+        root = root.resolve()
         for rel in files:
             p = (root / rel).resolve()
-            if not p.exists():
+            if not p.is_relative_to(root) or not p.is_file():
                 continue
             rel_lower = rel.lower()
             is_cmake = rel_lower == "cmakelists.txt" or rel_lower.endswith("/cmakelists.txt")
@@ -829,6 +839,28 @@ class BuildLoop:
 
     async def run(self, project_root: Path, files: List[str]) -> BuildResult:
         """对项目根下的一组文件跑工程循环。"""
+        return await run_in_threadpool(self._run, project_root, files)
+
+    def _run(self, project_root: Path, files: List[str]) -> BuildResult:
+        result = self._run_primary(project_root, files)
+        components = set()
+        for filename in files:
+            path = Path(filename.replace("\\", "/"))
+            kind = _MANIFEST_TYPES.get(path.name.lower())
+            if kind in ("cmake", "node", "python"):
+                components.add((kind, path.parent.as_posix()))
+        if result.project_type != "unknown":
+            if not any(kind == result.project_type for kind, _ in components):
+                components.add((result.project_type, "."))
+            for kind, directory in sorted(components):
+                status = result.status if (kind, directory) == (result.project_type, ".") else "not_verified"
+                result.components.append({"type": kind, "path": directory, "status": status})
+            if result.status == "passed" and any(part["status"] != "passed" for part in result.components):
+                result.status = "partial"
+                result.build_log += "只验证了部分组件。\n"
+        return result
+
+    def _run_primary(self, project_root: Path, files: List[str]) -> BuildResult:
         result = BuildResult()
         log_lines: List[str] = []
 
@@ -843,6 +875,11 @@ class BuildLoop:
             log_lines.append("无法识别项目类型，跳过编译")
             result.status = "no_project"
             result.build_log = "\n".join(log_lines) + "\n"
+            return result
+
+        if project_type in ("rust", "go", "java"):
+            result.status = "unsupported"
+            result.build_log = "\n".join(log_lines + ["当前构建循环不支持此项目类型"]) + "\n"
             return result
 
         # 检测编译器是否可用
@@ -877,6 +914,7 @@ class BuildLoop:
             if compile_out.ok:
                 log_lines.append("编译通过 ✓")
                 result.status = "passed"
+                result.errors = []
                 # 跑 linter（clang-tidy / cppcheck 或规则扫描）
                 lint = self._run_linters(project_root, files)
                 result.linter_findings = lint
@@ -895,11 +933,15 @@ class BuildLoop:
                 result.status = "failed"
                 break
 
+            if round_i == self.max_rounds:
+                log_lines.append("构建轮次已用完，保留最后一次验证过的状态")
+                result.status = "failed"
+                break
+
             # 自动修复（带经验记忆）
             fixer = AutoFixer(project_root, memory=self.memory)
             actions = fixer.fix_errors(errors)
             result.fixes.extend(actions)
-            attempted.extend(error_sig(e) for e in errors)
             # 记录修复尝试（known_bad 累积依赖此数据）
             if self.memory is not None:
                 try:
@@ -908,7 +950,15 @@ class BuildLoop:
                         if a.applied:
                             applied_desc[a.file] = a.description
                     for e in errors:
-                        self.memory.record_attempt(error_sig(e), applied_desc.get(e.file, ""))
+                        target = fixer._resolve_path(e.file) if e.file else None
+                        path = target.relative_to(project_root.resolve()).as_posix() if target else ""
+                        if e.source == "python" and e.code == "ModuleNotFoundError":
+                            path = "requirements.txt"
+                        if path in applied_desc:
+                            sig = error_sig(e)
+                            if sig not in attempted:
+                                self.memory.record_attempt(sig, applied_desc[path])
+                                attempted.append(sig)
                 except Exception as me:
                     logger.warning("修复尝试记录失败（忽略）: %s", me)
             if fixer.last_skipped_sigs:
@@ -954,11 +1004,11 @@ class BuildLoop:
             r_cmake = self.sandbox.run(str(project_root), ["cmake", "--version"], timeout=15)
             r_cpp = self.sandbox.run(
                 str(project_root),
-                ["g++", "--version"] if os_name_nt() else ["g++", "--version"],
+                ["g++", "--version"],
                 timeout=15,
             )
-            cmake_ok = r_cmake.ok or "cmake version" in (r_cmake.stdout + r_cmake.stderr).lower()
-            cpp_ok = r_cpp.ok or "g++" in (r_cpp.stdout + r_cpp.stderr).lower()
+            cmake_ok = r_cmake.ok
+            cpp_ok = r_cpp.ok
             summary_lines.append(
                 "cmake=%s g++=%s" % ("ok" if cmake_ok else "missing", "ok" if cpp_ok else "missing")
             )
@@ -970,7 +1020,7 @@ class BuildLoop:
             all_available = make_ok
         elif project_type == "python":
             r_py = self.sandbox.run(str(project_root), ["python", "--version"], timeout=15)
-            py_ok = r_py.ok or "python" in (r_py.stdout + r_py.stderr).lower()
+            py_ok = r_py.ok
             summary_lines.append("python=%s" % ("ok" if py_ok else "missing"))
             all_available = py_ok
         elif project_type == "node":
@@ -1009,11 +1059,13 @@ class BuildLoop:
         if project_type == "python":
             return self._compile_python(project_root)
         if project_type == "node":
-            return self.sandbox.run(str(project_root), ["npm", "install"], timeout=180)
-        # 其它类型：返回成功（占位）
+            result = self.sandbox.run(str(project_root), ["npm", "install"], timeout=180)
+            if not result.ok:
+                return result
+            return self.sandbox.run(str(project_root), ["npm", "run", "build"], timeout=180)
         return CommandResult(
             command=["<noop>"],
-            returncode=0,
+            returncode=-1,
             stdout="(no compile step for %s)" % project_type,
             stderr="",
             duration_ms=0,
@@ -1027,6 +1079,8 @@ class BuildLoop:
         out: List[str] = []
         try:
             for p in sorted(project_root.rglob("*.py")):
+                if p.is_symlink() or not p.resolve().is_relative_to(project_root.resolve()):
+                    continue
                 rel = p.relative_to(project_root).as_posix()
                 parts = rel.split("/")
                 if any(
@@ -1053,7 +1107,7 @@ class BuildLoop:
 
         if not py_files:
             return CommandResult(
-                command=["python", "-m", "py_compile"], returncode=0,
+                command=["python", "-m", "py_compile"], returncode=1,
                 stdout="(no .py files)", stderr="", duration_ms=0, mode=mode,
             )
 
@@ -1109,7 +1163,7 @@ class BuildLoop:
             r_ver = self.sandbox.run(
                 str(project_root), ["python", "-m", "pytest", "--version"], timeout=30
             )
-            if r_ver.ok or "pytest" in (r_ver.stdout + r_ver.stderr).lower():
+            if r_ver.ok:
                 r = self.sandbox.run(
                     str(project_root),
                     ["python", "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider"],
@@ -1123,7 +1177,7 @@ class BuildLoop:
                     )
                 notes.append("(stage 3/3 pytest 通过)")
             else:
-                notes.append("(stage 3/3 pytest 跳过: pytest 未安装)")
+                return r_ver
 
         return CommandResult(
             command=["python", "-m", "py_compile", "+ import-smoke", "+ pytest"],
@@ -1180,21 +1234,14 @@ class BuildLoop:
 
     def _detect_project_type(self, root: Path, files: List[str]) -> str:
         """根据文件清单判断项目类型。"""
+        names_at_root = {Path(f).name.lower() for f in files if Path(f).parent == Path(".")}
+        for manifest, kind in _MANIFEST_TYPES.items():
+            if manifest in names_at_root:
+                return kind
         names = {Path(f).name.lower() for f in files}
-        if "cmakelists.txt" in names:
-            return "cmake"
-        if "makefile" in names:
-            return "make"
-        if "package.json" in names:
-            return "node"
-        if "cargo.toml" in names:
-            return "rust"
-        if "go.mod" in names:
-            return "go"
-        if "pom.xml" in names or any(f.endswith(".java") for f in files):
-            return "java"
-        if "pyproject.toml" in names or "setup.py" in names or "requirements.txt" in names:
-            return "python"
+        for manifest, kind in _MANIFEST_TYPES.items():
+            if manifest in names or (kind == "java" and any(f.endswith(".java") for f in files)):
+                return kind
         if any(f.endswith(".py") for f in files):
             return "python"
         if any(f.lower().endswith((".cpp", ".cc", ".cxx", ".c")) for f in files):
@@ -1202,12 +1249,9 @@ class BuildLoop:
         # 兜底：扫项目根下实际文件
         try:
             for p in root.iterdir():
-                if p.is_file() and p.name.lower() == "cmakelists.txt":
-                    return "cmake"
-                if p.is_file() and p.name.lower() == "makefile":
-                    return "make"
-                if p.is_file() and p.name.lower() == "package.json":
-                    return "node"
+                kind = _MANIFEST_TYPES.get(p.name.lower())
+                if p.is_file() and kind in ("cmake", "make", "node"):
+                    return kind
         except Exception:
             pass
         return "unknown"
@@ -1225,12 +1269,6 @@ class BuildLoop:
             except Exception:
                 pass
         return artifacts
-
-
-def os_name_nt() -> bool:
-    """避免在模块顶层 import os 多次。"""
-    import os
-    return os.name == "nt"
 
 
 # ---- 单例 ----

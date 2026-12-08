@@ -1,13 +1,31 @@
 import { useEffect, useState } from 'react'
-import { Spin, Empty, Typography, theme } from 'antd'
-import Editor from '@monaco-editor/react'
+import { Button, Spin, Empty, Typography, message, theme } from 'antd'
+import Editor, { loader } from '@monaco-editor/react'
+import * as monaco from 'monaco-editor'
+import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker'
+import CssWorker from 'monaco-editor/language/css/css.worker.js?worker'
+import HtmlWorker from 'monaco-editor/language/html/html.worker.js?worker'
+import JsonWorker from 'monaco-editor/language/json/json.worker.js?worker'
+import TsWorker from 'monaco-editor/language/typescript/ts.worker.js?worker'
 import api from '../api/client'
+
+globalThis.MonacoEnvironment = {
+  getWorker(_module, label) {
+    if (label === 'json') return new JsonWorker()
+    if (['css', 'scss', 'less'].includes(label)) return new CssWorker()
+    if (['html', 'handlebars', 'razor'].includes(label)) return new HtmlWorker()
+    if (['typescript', 'javascript'].includes(label)) return new TsWorker()
+    return new EditorWorker()
+  },
+}
+loader.config({ monaco })
 
 const { Text } = Typography
 
 interface Props {
   projectId: string | null
   filePath: string | null
+  revision: number
 }
 
 function detectLanguage(path: string): string {
@@ -44,9 +62,12 @@ function detectLanguage(path: string): string {
   return map[ext] || 'plaintext'
 }
 
-export default function CodeEditor({ projectId, filePath }: Props) {
+export default function CodeEditor({ projectId, filePath, revision }: Props) {
   const [content, setContent] = useState('')
+  const [savedContent, setSavedContent] = useState('')
   const [loading, setLoading] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
   const { token: themeToken } = theme.useToken()
 
   useEffect(() => {
@@ -54,20 +75,44 @@ export default function CodeEditor({ projectId, filePath }: Props) {
       setContent('')
       return
     }
+    const request = new AbortController()
     setLoading(true)
+    setError('')
     api
-      .get(`/agent/projects/${projectId}/file`, { params: { path: filePath } })
+      .get(`/agent/projects/${projectId}/file`, { params: { path: filePath }, signal: request.signal })
       .then((res: any) => {
-        setContent(res?.content ?? '')
+        if (!request.signal.aborted) {
+          const loaded = res?.content ?? ''
+          setContent(loaded)
+          setSavedContent(loaded)
+        }
       })
-      .catch(() => setContent(''))
-      .finally(() => setLoading(false))
-  }, [projectId, filePath])
+      .catch(() => {
+        if (!request.signal.aborted) setError('读取文件失败')
+      })
+      .finally(() => {
+        if (!request.signal.aborted) setLoading(false)
+      })
+    return () => request.abort()
+  }, [projectId, filePath, revision])
 
-  if (!filePath) {
+  const save = async () => {
+    setSaving(true)
+    try {
+      await api.post('/tools/file/write', { project_id: projectId, path: filePath, content })
+      setSavedContent(content)
+      message.success('已保存')
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (!projectId || !filePath || error) {
     return (
       <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-        <Empty description="从左侧选择文件查看代码" />
+        <Empty description={error || '从左侧选择文件查看代码'} />
       </div>
     )
   }
@@ -87,9 +132,13 @@ export default function CodeEditor({ projectId, filePath }: Props) {
           padding: '8px 12px',
           borderBottom: `1px solid ${themeToken.colorBorderSecondary}`,
           background: themeToken.colorFillQuaternary,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
         }}
       >
         <Text code>{filePath}</Text>
+        <Button size="small" onClick={save} loading={saving} disabled={content === savedContent}>保存</Button>
       </div>
       <div style={{ flex: 1 }}>
         <Editor

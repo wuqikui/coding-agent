@@ -160,8 +160,7 @@ def test_auto_rewrite_spaces_to_tab():
     print(f"[PASS] auto_rewrite 4space→tab: applied={result.applied}")
 
 
-def test_auto_rewrite_cpp_function_naming():
-    # camelCase 函数 → snake_case（C++ profile）
+def test_auto_rewrite_preserves_cpp_symbols():
     code = '''#include <iostream>
 int calculateTotal(int a, int b) {
     return a + b;
@@ -172,10 +171,14 @@ int calculateTotal(int a, int b) {
         trailing_semicolon=True,
     )
     result = auto_rewrite(code, profile, "cpp")
-    assert result.applied, f"expected rewrite applied, got {result.applied}"
-    assert "calculate_total" in result.content, f"snake_case name expected: {result.content!r}"
-    assert "calculateTotal" not in result.content or "calculate_total" in result.content
-    print(f"[PASS] auto_rewrite cpp camel→snake: applied={result.applied}")
+    assert not result.applied
+    assert result.content == code
+
+
+def test_auto_rewrite_preserves_python_nesting_and_strings():
+    code = 'def main():\n  if True:\n    return """line 1\n    line 2"""\n'
+    profile = CodeStyleProfile(indent=2, naming="snake_case")
+    assert auto_rewrite(code, profile, "python").content == code
 
 
 def test_auto_rewrite_idempotent_on_clean_code():
@@ -241,7 +244,7 @@ def _score_consistency(content: str, profile: CodeStyleProfile, language: str) -
 
 
 def test_rubric_consistency_threshold():
-    """TR-9.1: 重写后风格一致性 ≥4 分。"""
+    """安全转换改善缩进，函数命名问题仍由报告标出。"""
     # 原始：tab 缩进 + camelCase 命名，profile 要求 4空格 + snake_case
     bad_code = "def calculateTotal(items):\n\ttotal = 0\n\tfor item in items:\n\t\ttotal += item\n\treturn total\n"
     profile = CodeStyleProfile(indent=4, naming="snake_case", comment_language="中文")
@@ -254,8 +257,9 @@ def test_rubric_consistency_threshold():
     assert result.applied, "应有重写"
 
     score_after = _score_consistency(result.content, profile, "python")
-    assert score_after >= 4, f"TR-9.1: 重写后一致性应 ≥4 分，实际 {score_after} 分"
-    print(f"[PASS] TR-9.1 rubric: {score_before} 分 → 重写后 {score_after} 分 (阈值 4)")
+    assert score_after >= score_before
+    assert "def calculateTotal(" in result.content
+    assert {v.rule for v in check_consistency(result.content, profile, "python", "test")} == {"naming"}
 
 
 # ============================================================================
@@ -373,7 +377,7 @@ if __name__ == "__main__":
         test_check_consistency_clean_code,
         test_auto_rewrite_tab_to_spaces,
         test_auto_rewrite_spaces_to_tab,
-        test_auto_rewrite_cpp_function_naming,
+        test_auto_rewrite_preserves_cpp_symbols,
         test_auto_rewrite_idempotent_on_clean_code,
         test_merge_styles_majority,
         test_get_language_default_fallback,

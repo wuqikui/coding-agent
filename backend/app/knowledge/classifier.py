@@ -14,7 +14,6 @@
 """
 from __future__ import annotations
 
-import re
 from typing import Dict, List
 
 # 文件名特征（小写匹配）

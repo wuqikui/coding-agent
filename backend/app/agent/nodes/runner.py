@@ -11,14 +11,12 @@ Task 8 升级（替换 Task 7 骨架）：
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any, Dict, List
 
 from app.agent.build_loop import get_build_loop
 from app.agent.state import AgentState, append_message
 from app.agent.workspace import get_workspace
 from app.deps import get_audit_logger
-from app.gateway.router import get_gateway_router  # noqa: F401  (保留导入位置)
 
 logger = logging.getLogger("agent.nodes.runner")
 
@@ -80,6 +78,9 @@ def _build_scripts(project_type: str) -> Dict[str, str]:
 
 async def runner_node(state: AgentState) -> Dict[str, Any]:
     """install→build→run 真实编译 + 自动修复。返回 {run_result, build_log, status, messages}。"""
+    if state.get("status") == "write_failed":
+        return {"run_result": {"build": {"status": "write_failed"}}}
+
     project_id = state.get("project_id", "")
     generated = dict(state.get("generated_files") or {})
     user_id = state.get("user_id", "")
@@ -93,11 +94,15 @@ async def runner_node(state: AgentState) -> Dict[str, Any]:
     written_scripts: List[str] = []
     if project_id:
         for name, content in scripts.items():
+            if name in generated:
+                continue
             try:
-                ws.write_file(project_id, name, content)
+                ws.write_file(project_id, name, content, overwrite=False)
                 written_scripts.append(name)
                 # 同步回 generated_files，便于前端查看
                 generated[name] = content
+            except FileExistsError:
+                continue
             except Exception as e:
                 logger.warning("写入运行脚本失败 %s: %s", name, e)
 
@@ -113,14 +118,18 @@ async def runner_node(state: AgentState) -> Dict[str, Any]:
     is_llm_fix = prev_status == "failed"
     prev_fix_rounds = int(state.get("fix_rounds", 0) or 0)
 
-    build_result_dict: Dict[str, Any] = {}
     if project_id:
         project_root = ws.project_root(project_id)
         files_for_build = [k for k in generated.keys() if k not in ("run.sh", "docker-compose.yml")]
         try:
             loop = get_build_loop()
-            result = await loop.run(Path(project_root), files_for_build)
+            result = await loop.run(project_root, files_for_build)
             build_result_dict = result.to_dict()
+            for name in {action.file for action in result.fixes if action.applied}:
+                try:
+                    generated[name] = ws.read_file(project_id, name)
+                except (OSError, ValueError):
+                    logger.warning("无法读取修复后的文件 %s", name)
             build_log_lines.append("工程循环状态: %s" % result.status)
             build_log_lines.append("实际轮次: %d / %d (max)" % (result.rounds, loop.max_rounds))
             build_log_lines.append("错误数: %d" % len(result.errors))
@@ -143,14 +152,9 @@ async def runner_node(state: AgentState) -> Dict[str, Any]:
         build_log_lines.append("无 project_id，跳过真实编译")
         build_result_dict = {"status": "no_project", "note": "无 project_id"}
 
-    # 状态映射：
-    #   BuildLoop passed / tooling_missing / no_project → 视为构建骨架完成，不触发重试
-    #   BuildLoop failed → 触发 graph 条件边（fix_rounds<1 时回 generator LLM 修复）
+    # 只有构建通过才标记 done。failed 仍由条件边决定是否进入模型修复。
     loop_status = build_result_dict.get("status", "unknown")
-    if loop_status in ("passed", "tooling_missing", "no_project"):
-        graph_status = "built"
-    else:
-        graph_status = "failed"
+    graph_status = "done" if loop_status == "passed" else loop_status
 
     # fix_rounds 计数：只在 LLM 修复重入时 +1（BuildLoop 内部的规则修复轮次单独记录在 build_result.rounds）
     fix_rounds = prev_fix_rounds + (1 if is_llm_fix else 0)
@@ -215,16 +219,22 @@ async def runner_node(state: AgentState) -> Dict[str, Any]:
         msg = "🔧 构建骨架完成：类型=%s，已生成 %s。" % (
             project_type, ", ".join(written_scripts) or "(无脚本)",
         )
-    else:
-        msg = "❌ 真实编译失败：%s，%d 轮修复后仍有 %d 个错误。将由 LLM 尝试 1 轮修复。" % (
+    elif loop_status == "partial":
+        msg = "⚠ 只验证了部分组件，其他组件尚未构建。"
+    elif loop_status == "failed":
+        msg = "❌ 构建失败：%s，已尝试构建 %d 轮，记录 %d 条错误。" % (
             project_type,
             build_result_dict.get("rounds", 0),
             len(build_result_dict.get("errors", [])),
         )
+    else:
+        msg = "⚠ 尚未验证构建（%s）。" % loop_status
 
+    build_log = (state.get("build_log") or "") + "\n".join(build_log_lines) + "\n"
     return {
         "run_result": run_result,
-        "build_log": (state.get("build_log") or "") + "\n".join(build_log_lines) + "\n",
+        "build_log": build_log,
+        "file_tree": sorted(generated),
         "generated_files": generated,
         "fix_rounds": fix_rounds,
         "status": graph_status,
@@ -236,7 +246,9 @@ async def runner_node(state: AgentState) -> Dict[str, Any]:
                 "project_type": project_type,
                 "scripts": written_scripts,
                 "build_status": loop_status,
+                "build_components": build_result_dict.get("components", []),
                 "rounds": build_result_dict.get("rounds", 0),
+                "build_log": build_log[-32000:],
             },
         ),
     }

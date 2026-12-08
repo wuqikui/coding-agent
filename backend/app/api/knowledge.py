@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
@@ -20,8 +20,9 @@ from pydantic import BaseModel, Field
 from app.knowledge.channels import CHANNEL_DESCRIPTIONS
 from app.knowledge.manager import KnowledgeBase
 from app.knowledge.vector import CHANNELS
+from app.deps import get_current_user, require_role
 
-router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
+router = APIRouter(prefix="/api/knowledge", tags=["knowledge"], dependencies=[Depends(get_current_user)])
 
 
 # ---- 单例依赖 ----
@@ -78,8 +79,8 @@ async def list_channels(kb: KnowledgeBase = Depends(get_knowledge_base)):
     }
 
 
-@router.post("/ingest")
-async def ingest(
+@router.post("/ingest", dependencies=[Depends(require_role("admin", "dev"))])
+def ingest(
     req: IngestRequest,
     kb: KnowledgeBase = Depends(get_knowledge_base),
 ):
@@ -103,7 +104,7 @@ async def ingest(
 
 
 @router.post("/search")
-async def search(
+def search(
     req: SearchRequest,
     kb: KnowledgeBase = Depends(get_knowledge_base),
 ):
@@ -117,7 +118,7 @@ async def search(
 
 
 @router.post("/route-search")
-async def route_search(
+def route_search(
     req: RouteSearchRequest,
     kb: KnowledgeBase = Depends(get_knowledge_base),
 ):
@@ -138,13 +139,13 @@ async def route_search(
 
 
 @router.get("/stats")
-async def stats(kb: KnowledgeBase = Depends(get_knowledge_base)):
+def stats(kb: KnowledgeBase = Depends(get_knowledge_base)):
     """各库统计。"""
     return kb.stats()
 
 
 @router.post("/symbol-search")
-async def symbol_search(
+def symbol_search(
     req: SymbolSearchRequest,
     kb: KnowledgeBase = Depends(get_knowledge_base),
 ):

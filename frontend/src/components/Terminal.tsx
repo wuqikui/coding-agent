@@ -48,28 +48,18 @@ export default function Terminal({ projectId, output }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 增量写入 — 每次 output 变化时只追加新增部分
-  const lastWrittenRef = useRef(0)
+  const previousOutput = useRef('')
   useEffect(() => {
     const term = xtermRef.current
     if (!term) return
-    if (output.length > lastWrittenRef.current) {
-      term.write(output.slice(lastWrittenRef.current))
-      lastWrittenRef.current = output.length
-      fitRef.current?.fit()
-    }
-  }, [output])
-
-  // 切换项目时重置回放
-  useEffect(() => {
-    xtermRef.current?.clear()
-    lastWrittenRef.current = 0
-    if (output) {
-      xtermRef.current?.write(output)
-      lastWrittenRef.current = output.length
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId])
+    const previous = previousOutput.current
+    const isAppend = output.startsWith(previous)
+    if (!isAppend) term.reset()
+    const appended = isAppend ? output.slice(previous.length) : output
+    if (appended) term.write(appended)
+    previousOutput.current = output
+    fitRef.current?.fit()
+  }, [output, projectId])
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', background: '#1e1e1e' }}>
